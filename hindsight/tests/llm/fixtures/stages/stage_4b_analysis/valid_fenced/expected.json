@@ -1,0 +1,17 @@
+{
+  "extracted": [
+    {
+      "file_path": "src/Cache.swift",
+      "file_name": "Cache.swift",
+      "function_name": "Cache.evict",
+      "line_number": "82",
+      "severity": "high",
+      "issue": "Use-after-free on evicted entry",
+      "description": "evict() returns the entry then deallocates it.",
+      "suggestion": "Return a copy or extend the lifetime.",
+      "category": "memory",
+      "issueType": "memory"
+    }
+  ],
+  "valid": true
+}

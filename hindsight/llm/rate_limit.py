@@ -35,6 +35,16 @@ class AsyncRateLimiter:
         self._timestamps: Deque[float] = collections.deque()
         self._lock = asyncio.Lock()
 
+    @property
+    def max_requests(self) -> int:
+        """Maximum number of requests allowed per window."""
+        return self._max
+
+    @property
+    def window_seconds(self) -> float:
+        """Length of the sliding window in seconds."""
+        return self._window
+
     async def acquire(self) -> None:
         """Block until a slot is available in the current window."""
         while True:

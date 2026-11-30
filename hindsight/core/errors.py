@@ -1,6 +1,16 @@
 """
 Error handling infrastructure for Hindsight analyzers.
 Provides standardized error codes and result types for analyzer operations.
+
+This module is the *classification* half of Hindsight's error handling:
+`AnalyzerErrorCode` is a stable, serializable enum exposed to users and
+system administrators (e.g. in API responses or exit-code mapping), and
+`AnalysisResult` wraps one in a return-code-style result object. It does not
+define exception classes — those live in `hindsight.core.exceptions`. A
+`try`/`except` block typically catches a `HindsightError` subclass from
+`core.exceptions` and converts it to an `AnalysisResult.error(code, ...)`
+here at the boundary where a result needs to be returned or serialized
+rather than raised.
 """
 
 from enum import Enum

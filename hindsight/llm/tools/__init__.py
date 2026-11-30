@@ -45,13 +45,11 @@ from .registry import (
 )
 from .schemas import (
     TOOL_DEFINITIONS,
-    get_all_openai_function_schemas,
-    get_openai_function_schema,
     get_parameter_aliases,
     get_tool_definition,
+    get_tool_model,
     get_tool_names,
-    normalize_parameters,
-    validate_tool_parameters,
+    validate_tool_arguments,
 )
 from .shell import run_terminal_cmd_tool
 from .summary import get_summary_of_file_tool
@@ -100,20 +98,18 @@ __all__ = [
     "ToolStats",
     "build_default_registry",
     "check_file_size_tool",
-    "get_all_openai_function_schemas",
     "get_file_content_by_lines_tool",
     "get_implementation_tool",
-    "get_openai_function_schema",
     "get_parameter_aliases",
     "get_summary_of_file_tool",
     "get_tool_definition",
+    "get_tool_model",
     "get_tool_names",
     "inspect_directory_hierarchy_tool",
     "knowledge_tool_names",
     "list_files_tool",
-    "normalize_parameters",
     "read_file_tool",
     "register_knowledge_tools",
     "run_terminal_cmd_tool",
-    "validate_tool_parameters",
+    "validate_tool_arguments",
 ]

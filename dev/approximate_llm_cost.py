@@ -19,11 +19,6 @@ AWS_BEDROCK_PRICING: Dict[str, Dict[str, float]] = {
         "input": 0.003,   # $3.00 per million input tokens
         "output": 0.015,  # $15.00 per million output tokens
     },
-    # Claude 3 Opus
-    "anthropic.claude-3-opus-20240229-v1:0": {
-        "input": 0.015,   # $15.00 per million input tokens
-        "output": 0.075,  # $75.00 per million output tokens
-    },
 }
 
 
@@ -79,7 +74,7 @@ def main():
 Examples:
   %(prog)s -i 1000 -o 500
   %(prog)s --itokens 10000 --otokens 5000
-  %(prog)s -i 1000 -o 500 -m anthropic.claude-3-opus-20240229-v1:0
+  %(prog)s -i 1000 -o 500 -m anthropic.claude-sonnet-4-5-20250929-v1:0
         """
     )
     

@@ -1,0 +1,154 @@
+# Logic-bug catalog for internal-flow analysis (--check-data-flows, Phase 7).
+#
+# Each category describes one way two pieces of code can disagree about the same
+# data. There is no attacker; these are correctness bugs, not security issues.
+#
+# Fields:
+#   id: category id used in findings ("category" field) and in the LLM tools
+#   name: short category name
+#   description: plain-English definition of the category
+#   examples: concrete example bugs in this category
+#   look_for: what to look for in the code and contracts when checking this category
+
+categories:
+
+  - id: contract_mismatch
+    name: "Contract Mismatch"
+    description: >
+      A writer's guarantee about a value (nil-ability, range, units, format,
+      sentinel value) disagrees with what a reader assumes about the same value.
+    examples:
+      - "A property can be nil, but a reader force-unwraps it."
+      - "One writer stores milliseconds; a reader assumes seconds."
+      - "A function returns -1 as a sentinel for \"not found\"; a caller treats it as a valid index."
+    look_for:
+      - "Writer contract says can_be_nil true/unknown while a reader's state_reads assumes non-nil."
+      - "Different units or formats recorded in state_writes for the same data item."
+      - "A sentinel value produced by one function that another function never checks for."
+      - "A valid_range on a parameter or return value that a caller does not respect."
+
+  - id: inconsistent_handling
+    name: "Inconsistent Handling Across Paths"
+    description: >
+      Some code paths validate, normalize, or transform a value before using or
+      storing it; other paths that handle the same data skip that step.
+    examples:
+      - "One code path trims and lowercases an email before storing it; another stores it raw."
+      - "One writer clamps a value to a valid range; a second writer stores it unclamped."
+    look_for:
+      - "Two or more writers of the same data item with different normalization steps."
+      - "A validation step present in one contract's conditions but absent from another writer of the same item."
+
+  - id: lost_data
+    name: "Lost Data"
+    description: >
+      A value that should be persisted, returned, or passed along is silently
+      dropped: an early return skips a write, a conversion drops a field, or an
+      error is swallowed instead of surfaced.
+    examples:
+      - "An error path returns early and skips persisting an update."
+      - "encode(with:) writes a key that init(coder:) never reads."
+      - "A function catches an exception and returns a default value with no log and no retry."
+    look_for:
+      - "A function whose error_behavior is silently_returns or logs_only, on a path that also has a state write."
+      - "state_writes present in a contract that the function's early-return paths can skip."
+      - "A reader's state_reads that names a data item no contract lists as written."
+
+  - id: stale_state
+    name: "Stale or Derived State"
+    description: >
+      A value computed from other state is not recomputed when that other state
+      changes, or two related fields are updated without keeping them consistent
+      with each other.
+    examples:
+      - "A cached total is not recomputed when the items it is derived from change."
+      - "A \"count\" field and the collection it counts are updated in separate steps, not atomically."
+    look_for:
+      - "A data item whose value_shape or conditions describe it as derived from another item."
+      - "Writers of the source item that have no corresponding write to the derived item."
+      - "Two data items that must change together but are written by different functions."
+
+  - id: lossy_conversion
+    name: "Lossy Conversion"
+    description: >
+      Converting a value between types, units, or representations loses
+      information: truncation, rounding, timezone, locale, or encoding.
+    examples:
+      - "A timestamp is converted between a local time zone and UTC inconsistently."
+      - "A floating-point amount is truncated to an integer instead of rounded."
+      - "Text is re-encoded between UTF-8 and a legacy encoding, dropping characters."
+    look_for:
+      - "A format or units field that changes between a value's writer and its reader."
+      - "A narrowing type conversion (double to int, Int64 to Int32) on a value with a wide valid_range."
+      - "Locale- or timezone-sensitive formatting used on one side of a round trip only."
+
+  - id: ordering
+    name: "Ordering"
+    description: >
+      Code reads a value before it is initialized, or uses it after it has been
+      reset or invalidated.
+    examples:
+      - "A property is read in a method that can run before the initializer sets it."
+      - "A cache is read after invalidate() is called but before it is repopulated."
+    look_for:
+      - "A reader of a data item whose only writer is called later in the same flow (e.g. a later init step)."
+      - "A function described as a reset, invalidate, or stop that runs before readers in some call path."
+      - "threading or side_effects fields implying asynchronous initialization."
+
+  - id: concurrency
+    name: "Concurrency"
+    description: >
+      A check and the action based on it are not atomic, an update can be lost
+      when two queues touch the same data, or UI state is written off the main
+      thread.
+    examples:
+      - "A function checks if a value is set, then sets it, but another thread can run between the two steps."
+      - "Two queues can both read and increment the same counter, losing one increment."
+      - "A view property is written from a background queue."
+    look_for:
+      - "A data item written by functions whose threading fields name different queues or actors."
+      - "is_ui true on a function whose threading field is not the main queue/actor."
+      - "A read-then-write sequence on a shared item with no lock, queue, or actor isolation mentioned."
+
+  - id: boundaries
+    name: "Boundaries"
+    description: >
+      Code mishandles an empty collection, an off-by-one index, an overflow, or
+      a maximum value.
+    examples:
+      - "A loop or index computed from count - 1 runs on an empty array and underflows."
+      - "A counter is incremented without a check against its maximum value."
+    look_for:
+      - "valid_range fields with a minimum, maximum, or \"non-empty\" assumption that is not checked before use."
+      - "Index or count arithmetic in a reader applied to a collection a writer can leave empty."
+
+  - id: asymmetric_round_trip
+    name: "Asymmetric Round Trip"
+    description: >
+      Two operations that should mirror each other do not: encode/decode, save/load,
+      or an old/new format migration drops or renames a field.
+    examples:
+      - "encode(with:) writes a key that init(coder:) never reads, or vice versa."
+      - "A migration from an old persisted format to a new one drops a field with no default."
+    look_for:
+      - "A PairedOperation whose first and second sides reference different data items."
+      - "A key present in one side's state_writes/state_reads but missing from the other side."
+      - "A missing partner: a pair with an empty second (or first) side."
+
+  - id: unhandled_values
+    name: "Unhandled Cases and Unknown Values"
+    description: >
+      Code that branches on a value handles only some of the values it can
+      receive. An enum case, message type, header, or version that no branch
+      handles is silently ignored, falls through to the wrong branch, or leaves
+      a result or state unset.
+    examples:
+      - "A switch on a message type handles three of four enum cases and has no default, so the fourth leaves the parsed length uninitialized."
+      - "A writer adds a new status value; a reader's if/else chain only handles the old values and treats the new one as \"active\"."
+      - "A parser accepts an unsupported header version and continues as if it were the current version."
+      - "A default branch logs the unknown value and then carries on with stale state instead of failing."
+    look_for:
+      - "A switch or if/else chain over an enum, type tag, header, or version field with no default or final else."
+      - "A default branch that does not fail closed: it continues, returns success, or reuses a previous value."
+      - "A writer that can produce a value (from its state_writes, valid_range, or sentinel_values) that a reader's branches do not handle."
+      - "A raw value or string converted to an enum or type with no handling for values that do not map to a known case."

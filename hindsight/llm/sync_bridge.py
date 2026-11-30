@@ -5,13 +5,21 @@ sync `filter_issues()` API but need to make per-issue LLM verdict calls. This
 module gives them a small entry point that spins up an `AsyncLLMClient` +
 event loop for the duration of one batch.
 
-Use sparingly — the preferred shape is async all the way through. This
-bridge exists so we can delete the legacy `hindsight.core.llm` stack without
-rewriting every sync caller at the same time.
+For entry points that run outside an event loop only — CLI tools and legacy
+sync callers (`directory_classifier.py`, `file_or_directory_summary_generator.py`)
+that execute before any `AnalysisSession` exists. Once a session (and its
+pooled `AsyncLLMClient`) is available, call its async API directly instead;
+`asyncio.run()` cannot nest inside a running loop, so calling this module from
+async pipeline code is a bug, not just wasted connections. This bridge exists
+so we can delete the legacy `hindsight.core.llm` stack without rewriting
+every sync caller at the same time.
 
 Safe to call from worker threads spawned by `asyncio.to_thread` (e.g., from
 `CodePipeline._apply_issue_filter`): the thread has no current event loop,
 so `asyncio.run` builds a fresh one without colliding with the main loop.
+Calling it directly from a coroutine running on the main thread's loop is the
+one unsafe case — `_warn_if_loop_running` logs an error identifying the
+caller before `asyncio.run()` raises its own `RuntimeError`.
 """
 
 from __future__ import annotations
@@ -23,8 +31,28 @@ from typing import Any, List, Optional
 from .bedrock import LLMClientConfig
 from .callsite import one_shot_json, one_shot_text
 from .client import AsyncLLMClient
-from .iterate import IterativeRunner, ToolExecutor
+from .iterate import IterativeRunner, ToolExecutor, coerce_outcome_value
 from .stages import StageSpec
+from ..utils.log_util import get_logger
+
+logger = get_logger(__name__)
+
+
+def _warn_if_loop_running(caller: str) -> None:
+    """Log an error if `caller` is invoked while a loop is running in this
+    thread. `asyncio.run()` raises its own `RuntimeError` right after this —
+    this just names the caller so the error points at the actual bug (a sync
+    bridge call from async pipeline code) instead of a bare "cannot be
+    called from a running event loop"."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return  # No loop running in this thread — the expected, safe case.
+    logger.error(
+        f"{caller} was called while an event loop is already running in this "
+        "thread. Use the async API on the session's AsyncLLMClient directly "
+        "instead of this sync bridge."
+    )
 
 # Per-batch fan-out cap for `run_many`. The bridge has no rate limiter of its
 # own (unlike the async pipeline's `bounded_gather`), and each filter batch
@@ -90,9 +118,11 @@ class SyncStageRunner:
         if not user_prompts:
             return []
 
+        _warn_if_loop_running("SyncStageRunner.run_many")
+
         async def _runner() -> List[Optional[Any]]:
             sem = asyncio.Semaphore(self._max_concurrency)
-            async with AsyncLLMClient(self._config) as client:
+            async with AsyncLLMClient(self._config, max_workers=self._max_concurrency) as client:
                 runner = IterativeRunner(client)
 
                 async def _run_one(prompt: str) -> Optional[Any]:
@@ -103,11 +133,12 @@ class SyncStageRunner:
                             tools=tools,
                             max_iterations=max_iterations,
                         )
-                    if outcome.error or outcome.text is None:
+                    if outcome.error or outcome.value is None:
                         return None
                     try:
-                        return json.loads(outcome.text)
-                    except json.JSONDecodeError:
+                        return coerce_outcome_value(outcome.value)
+                    except json.JSONDecodeError as exc:
+                        logger.warning(f"[{stage.name}] Stage output was not valid JSON: {exc}")
                         return None
 
                 # gather() preserves input order, which callers rely on to zip
@@ -166,6 +197,7 @@ def one_shot_text_sync(
                 enable_system_cache=enable_system_cache,
             )
 
+    _warn_if_loop_running("one_shot_text_sync")
     return asyncio.run(_runner())
 
 
@@ -187,4 +219,5 @@ def one_shot_json_sync(
                 enable_system_cache=enable_system_cache,
             )
 
+    _warn_if_loop_running("one_shot_json_sync")
     return asyncio.run(_runner())

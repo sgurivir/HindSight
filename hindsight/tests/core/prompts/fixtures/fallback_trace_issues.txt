@@ -1,0 +1,15 @@
+CRITICAL: Your previous response did not contain a valid trace issues array.
+
+You MUST respond with ONLY a valid JSON ARRAY of trace-issue objects (dicts). If no issues are found, return exactly `[]`.
+
+### Required schema (each item)
+```json
+{
+  "function_name": "string", "file_path": "string", "line_number": "string",
+  "severity": "string — high | medium | low",
+  "issue": "string", "description": "string", "suggestion": "string",
+  "category": "string", "issueType": "string"
+}
+```
+
+Your response MUST start with `[` and end with `]`. Return JSON ONLY.

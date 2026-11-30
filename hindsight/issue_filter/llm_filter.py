@@ -11,14 +11,21 @@ import sys
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import TYPE_CHECKING, List, Dict, Any, Optional
 from ..utils.log_util import get_logger
 from ..utils.output_directory_provider import get_output_directory_provider
 from ..core.constants import LLM_FILTER_BATCH_SIZE, DEFAULT_LLM_API_END_POINT, DEFAULT_LLM_MODEL, DEFAULT_MAX_TOKENS
 
+if TYPE_CHECKING:
+    from ..llm import AsyncLLMClient, AsyncRateLimiter
+
 # Add the project root to Python path for imports
 project_root = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(project_root))
+
+# Per-batch fan-out cap for `afilter_issues` when the caller does not pass
+# its own `max_concurrency` (mirrors `sync_bridge.DEFAULT_STAGE_CONCURRENCY`).
+DEFAULT_FILTER_CONCURRENCY = 5
 
 
 class LLMBasedFilter:
@@ -65,7 +72,7 @@ class LLMBasedFilter:
                 os.makedirs(self.dropped_issues_dir, exist_ok=True)
                 self.logger.info(f"Level 2 dropped issues directory created: {self.dropped_issues_dir}")
             except Exception as e:
-                self.logger.error(f"Failed to create Level 2 dropped issues directory: {e}")
+                self.logger.error(f"Failed to create Level 2 dropped issues directory: {e}", exc_info=True)
                 self.dropped_issues_dir = None
         else:
             # Auto-create directory using output provider
@@ -76,7 +83,7 @@ class LLMBasedFilter:
                 os.makedirs(self.dropped_issues_dir, exist_ok=True)
                 self.logger.info(f"Level 2 dropped issues directory created: {self.dropped_issues_dir}")
             except Exception as e:
-                self.logger.error(f"Failed to create Level 2 dropped issues directory: {e}")
+                self.logger.error(f"Failed to create Level 2 dropped issues directory: {e}", exc_info=True)
                 self.dropped_issues_dir = None
     
     def _save_dropped_issue(self, issue: Dict[str, Any], reason: str = "Marked as trivial by LLM") -> None:
@@ -118,7 +125,7 @@ class LLMBasedFilter:
             self.logger.debug(f"Level 2 dropped issue saved to: {filepath}")
             
         except Exception as e:
-            self.logger.error(f"Failed to save Level 2 dropped issue: {e}")
+            self.logger.error(f"Failed to save Level 2 dropped issue: {e}", exc_info=True)
     
     def filter_issues(self, issues: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """
@@ -177,6 +184,50 @@ class LLMBasedFilter:
         
         return filtered_issues
     
+    @staticmethod
+    def _trivial_verdict_payload(issue: Dict[str, Any]) -> str:
+        """Build the per-issue user prompt JSON for `stage_trivial_filter`."""
+        return json.dumps({
+            "issue": issue.get("issue", ""),
+            "category": issue.get("category", ""),
+            "issueType": issue.get("issueType", issue.get("issue_type", "")),
+            "severity": issue.get("severity", ""),
+            "description": issue.get("description", ""),
+            "suggestion": issue.get("suggestion", ""),
+        }, indent=2)
+
+    def _apply_trivial_verdicts(
+        self,
+        issues: List[Dict[str, Any]],
+        verdicts: List[Optional[Any]],
+    ) -> List[Dict[str, Any]]:
+        """Keep issues whose verdict is not `{"result": true}`; drop the rest
+        (and save them for audit). A missing verdict keeps the issue."""
+        filtered_issues: List[Dict[str, Any]] = []
+        dropped_count = 0
+        for idx, (issue, verdict) in enumerate(zip(issues, verdicts), start=1):
+            if isinstance(verdict, dict) and verdict.get("result") is True:
+                dropped_count += 1
+                preview = issue.get("issue", "")[:100]
+                self.logger.info(f"Issue {idx} marked as trivial by LLM: {preview}...")
+                self._save_dropped_issue(issue, "Marked as trivial by LLM")
+            else:
+                if verdict is None:
+                    self.logger.debug(f"No verdict for issue {idx}; keeping it")
+                filtered_issues.append(issue)
+
+        filtered_count = len(filtered_issues)
+        if dropped_count > 0:
+            self.logger.info(
+                f"LLMBasedFilter: LLM filtered {dropped_count} trivial issues, "
+                f"keeping {filtered_count}"
+            )
+        else:
+            self.logger.info(
+                f"LLMBasedFilter: LLM found no trivial issues, keeping all {filtered_count}"
+            )
+        return filtered_issues
+
     def _llm_filter_issues(self, issues: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """LLM-based filtering using the trivial issue filter prompt.
 
@@ -199,12 +250,12 @@ class LLMBasedFilter:
             f"LLMBasedFilter: trivial filtering {original_count} issues via stage_trivial_filter"
         )
 
-        prompt_path = Path(__file__).parent.parent / "core" / "prompts" / "trivialIssueFilterPrompt.md"
+        from ..core.prompts.prompt_files import read_prompt_file
+
         try:
-            with open(prompt_path, "r", encoding="utf-8") as fh:
-                system_prompt = fh.read()
+            system_prompt = read_prompt_file("trivialIssueFilterPrompt.md")
         except Exception as exc:
-            self.logger.error(f"Failed to load trivial issue filter prompt: {exc}")
+            self.logger.error(f"Failed to load trivial issue filter prompt: {exc}", exc_info=True)
             return self._dummy_filter_issues(issues)
 
         try:
@@ -216,20 +267,11 @@ class LLMBasedFilter:
                 default_max_tokens=DEFAULT_MAX_TOKENS,
             )
         except Exception as exc:
-            self.logger.error(f"Failed to build client config: {exc}")
+            self.logger.error(f"Failed to build client config: {exc}", exc_info=True)
             return self._dummy_filter_issues(issues)
 
         # Build one user prompt per issue.
-        user_prompts: List[str] = []
-        for issue in issues:
-            user_prompts.append(json.dumps({
-                "issue": issue.get("issue", ""),
-                "category": issue.get("category", ""),
-                "issueType": issue.get("issueType", issue.get("issue_type", "")),
-                "severity": issue.get("severity", ""),
-                "description": issue.get("description", ""),
-                "suggestion": issue.get("suggestion", ""),
-            }, indent=2))
+        user_prompts = [self._trivial_verdict_payload(issue) for issue in issues]
 
         try:
             runner = SyncStageRunner(client_config)
@@ -239,35 +281,89 @@ class LLMBasedFilter:
                 max_iterations=3,
             )
         except Exception as exc:
-            self.logger.error(f"SyncStageRunner failed; keeping all issues: {exc}")
+            self.logger.error(f"SyncStageRunner failed; keeping all issues: {exc}", exc_info=True)
             return list(issues)
 
-        filtered_issues: List[Dict[str, Any]] = []
-        dropped_count = 0
-        for idx, (issue, verdict) in enumerate(zip(issues, verdicts), start=1):
-            if isinstance(verdict, dict) and verdict.get("result") is True:
-                dropped_count += 1
-                preview = issue.get("issue", "")[:100]
-                self.logger.info(f"Issue {idx} marked as trivial by LLM: {preview}...")
-                self._save_dropped_issue(issue, "Marked as trivial by LLM")
-            else:
-                # No verdict / verdict says keep → preserve the issue.
-                if verdict is None:
-                    self.logger.debug(f"No verdict for issue {idx}; keeping it")
-                filtered_issues.append(issue)
+        return self._apply_trivial_verdicts(issues, verdicts)
 
-        filtered_count = len(filtered_issues)
-        if dropped_count > 0:
+    async def afilter_issues(
+        self,
+        issues: List[Dict[str, Any]],
+        *,
+        llm: "AsyncLLMClient",
+        rate_limiter: Optional["AsyncRateLimiter"] = None,
+        max_concurrency: int = DEFAULT_FILTER_CONCURRENCY,
+    ) -> List[Dict[str, Any]]:
+        """Async counterpart of `filter_issues`.
+
+        Runs every issue's verdict call on the caller's shared
+        `AsyncLLMClient` (the session's pooled client) through `bounded_gather`
+        instead of spinning up a private client via `SyncStageRunner`. Keeps
+        the same dummy/real split and "no verdict → keep the issue" behavior
+        as the sync path.
+        """
+        if not issues:
+            return issues
+
+        if not self.is_available():
+            original_count = len(issues)
             self.logger.info(
-                f"LLMBasedFilter: LLM filtered {dropped_count} trivial issues, "
-                f"keeping {filtered_count}"
+                f"LLMBasedFilter: LLM filtering not available - returning all {original_count} issues"
             )
-        else:
-            self.logger.info(
-                f"LLMBasedFilter: LLM found no trivial issues, keeping all {filtered_count}"
+            return issues
+
+        if self.api_key == "dummy-key":
+            return self._dummy_filter_issues(issues)
+
+        return await self._async_llm_filter_issues(
+            issues, llm=llm, rate_limiter=rate_limiter, max_concurrency=max_concurrency
+        )
+
+    async def _async_llm_filter_issues(
+        self,
+        issues: List[Dict[str, Any]],
+        *,
+        llm: "AsyncLLMClient",
+        rate_limiter: Optional["AsyncRateLimiter"],
+        max_concurrency: int,
+    ) -> List[Dict[str, Any]]:
+        from hindsight.llm import IterativeRunner, bounded_gather, coerce_outcome_value, stage_trivial_filter
+        from ..core.prompts.prompt_files import read_prompt_file
+
+        original_count = len(issues)
+        self.logger.info(
+            f"LLMBasedFilter: trivial filtering {original_count} issues via stage_trivial_filter (async)"
+        )
+
+        try:
+            system_prompt = read_prompt_file("trivialIssueFilterPrompt.md")
+        except Exception as exc:
+            self.logger.error(f"Failed to load trivial issue filter prompt: {exc}", exc_info=True)
+            return self._dummy_filter_issues(issues)
+
+        stage = stage_trivial_filter(system_prompt, max_iterations=3)
+        runner = IterativeRunner(llm)
+
+        async def _verdict_for(issue: Dict[str, Any]) -> Optional[Any]:
+            outcome = await runner.run(
+                stage,
+                user_prompt=self._trivial_verdict_payload(issue),
+                max_iterations=3,
             )
-        return filtered_issues
-    
+            if outcome.error or outcome.value is None:
+                return None
+            try:
+                return coerce_outcome_value(outcome.value)
+            except json.JSONDecodeError as exc:
+                self.logger.warning(f"[trivial_filter] Stage output was not valid JSON: {exc}")
+                return None
+
+        outcomes = await bounded_gather(
+            issues, _verdict_for, max_concurrency=max_concurrency, rate_limiter=rate_limiter
+        )
+        verdicts = [outcome.result if outcome.ok else None for outcome in outcomes]
+        return self._apply_trivial_verdicts(issues, verdicts)
+
     def is_available(self) -> bool:
         """
         Check if LLM-based filtering is available.

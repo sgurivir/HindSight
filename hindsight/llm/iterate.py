@@ -29,16 +29,23 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, FrozenSet, Optional, Protocol
 
 from hindsight.core.constants import MAX_TOOL_ITERATIONS, SOFT_REMINDER_ITERATION
+from hindsight.core.prompts.prompt_files import read_prompt_file
 from hindsight.utils.log_util import get_logger
 
 from .client import AsyncLLMClient, LLMResponse
 from .conversation import ConversationState
 from .errors import LLMError
 from .logger import ConversationLogger
+from .output_models import apply_output_model, describe_output_model_error
 from .stages import StageSpec
 from .tool_protocol import ToolCall, extract_tool_requests
 
 logger = get_logger(__name__)
+
+# Loaded once at import time — these nudges never change at runtime, so
+# there is no need to read the files again on every iteration.
+_FINAL_ITERATION_NUDGE = read_prompt_file("shared/finalIterationNudge.md")
+_SOFT_REMINDER_NUDGE = read_prompt_file("shared/softReminderNudge.md")
 
 
 class ToolExecutor(Protocol):
@@ -78,11 +85,24 @@ _KB_DEFERRABLE_READ_TOOLS = frozenset({
 class IterationOutcome:
     """Result of one full stage run."""
 
-    text: Optional[str]            # extracted JSON string on success, or last assistant text
+    value: Optional[Any]           # parsed, validated JSON value on success; last assistant text on soft failure
     iterations: int
     input_tokens: int
     output_tokens: int
     error: Optional[str] = None
+    dropped_items: int = 0          # individually invalid list items dropped by `stage.output_model` (e.g. `IssueList`)
+
+
+def coerce_outcome_value(value: Optional[Any]) -> Any:
+    """Normalize an `IterationOutcome.value` to a parsed JSON value.
+
+    On the success path `value` is already the stage's parsed, validated
+    object — returned as-is. On the max-iterations soft-failure path it's the
+    model's raw, un-extracted text; this makes one `json.loads` attempt at it,
+    propagating `JSONDecodeError` the same way a direct `json.loads` call
+    would so existing callers' error handling is unchanged.
+    """
+    return json.loads(value) if isinstance(value, str) else value
 
 
 class IterativeRunner:
@@ -107,11 +127,12 @@ class IterativeRunner:
         token_callback: Optional[TokenUsageCallback] = None,
         max_iterations: Optional[int] = None,
     ) -> IterationOutcome:
-        """Drive `stage` to completion and return the validated JSON string.
+        """Drive `stage` to completion and return the validated JSON value.
 
-        Returns `IterationOutcome.text == None` only on hard API failure;
-        on max-iterations-exhausted the last assistant text is returned so the
-        caller can decide whether to retry or surface a soft failure.
+        Returns `IterationOutcome.value == None` only on hard API failure;
+        on max-iterations-exhausted the last assistant text (a `str`, not yet
+        parsed) is returned so the caller can decide whether to retry or
+        surface a soft failure.
         """
         max_iters = max_iterations if max_iterations is not None else stage.max_iterations or MAX_TOOL_ITERATIONS
         soft_reminder_at = (
@@ -127,13 +148,16 @@ class IterativeRunner:
         state.add_user(user_prompt)
 
         conversation = (
-            self._logger.start_conversation(stage.name, context_info)
+            self._logger.start_conversation(
+                stage.name, context_info, stage.system_prompt
+            )
             if self._logger is not None
             else None
         )
 
         total_input = 0
         total_output = 0
+        total_dropped = 0
         iteration = 0
         last_text: Optional[str] = None
 
@@ -164,7 +188,7 @@ class IterativeRunner:
                     if self._logger is not None and conversation is not None:
                         self._logger.record_turn(conversation, messages, {"error": str(exc)})
                     return IterationOutcome(
-                        text=None,
+                        value=None,
                         iterations=iteration,
                         input_tokens=total_input,
                         output_tokens=total_output,
@@ -228,40 +252,40 @@ class IterativeRunner:
                 validation_reason: Optional[str] = None
                 has_valid_json = False
 
-                if extracted and extracted.strip():
-                    try:
-                        parsed = json.loads(extracted)
-                        # Don't accept stray tool-call JSON as the final answer.
-                        if isinstance(parsed, dict) and "tool" in parsed:
-                            validation_reason = (
-                                "your response was a single tool-call JSON object instead of a final structured answer"
-                            )
-                        elif stage.validate_json(parsed):
-                            has_valid_json = True
-                        else:
-                            validation_reason = _describe_validation_failure(parsed)
-                            logger.info(f"[{stage.name}] JSON failed shape validator — {validation_reason}")
-                    except json.JSONDecodeError as exc:
+                if extracted is not None:
+                    # Don't accept stray tool-call JSON as the final answer.
+                    if isinstance(extracted, dict) and "tool" in extracted:
                         validation_reason = (
-                            f"the JSON in your response could not be parsed "
-                            f"(JSONDecodeError: {exc.msg} at line {exc.lineno} col {exc.colno})"
+                            "your response was a single tool-call JSON object instead of a final structured answer"
                         )
+                    elif stage.validate_json(extracted):
+                        has_valid_json = True
+                        if stage.output_model is not None:
+                            extracted, dropped = apply_output_model(stage.output_model, extracted)
+                            total_dropped += dropped
+                    elif stage.output_model is not None:
+                        validation_reason = describe_output_model_error(stage.output_model, extracted)
+                        logger.info(f"[{stage.name}] JSON failed shape validator — {validation_reason}")
+                    else:
+                        validation_reason = _describe_validation_failure(extracted)
+                        logger.info(f"[{stage.name}] JSON failed shape validator — {validation_reason}")
                 else:
                     validation_reason = "no JSON object or array was found in your response"
 
                 if has_valid_json:
                     logger.info(f"[{stage.name}] Analysis complete with valid JSON in iteration {iteration}")
                     return IterationOutcome(
-                        text=extracted,
+                        value=extracted,
                         iterations=iteration,
                         input_tokens=total_input,
                         output_tokens=total_output,
+                        dropped_items=total_dropped,
                     )
 
                 if iteration >= max_iters:
                     logger.info(f"[{stage.name}] Analysis complete (max iterations reached)")
                     return IterationOutcome(
-                        text=assistant_text,
+                        value=assistant_text,
                         iterations=iteration,
                         input_tokens=total_input,
                         output_tokens=total_output,
@@ -273,7 +297,7 @@ class IterativeRunner:
 
             # Loop exit (defensive — covered by the iteration>=max_iters branch above).
             return IterationOutcome(
-                text=last_text,
+                value=last_text,
                 iterations=iteration,
                 input_tokens=total_input,
                 output_tokens=total_output,
@@ -298,19 +322,10 @@ class IterativeRunner:
         stage_name: str,
     ) -> None:
         if iteration == max_iters and tools_enabled:
-            state.add_user(
-                "CRITICAL: This is your FINAL iteration. You MUST produce your JSON verdict NOW "
-                "based on what you have gathered so far. Do NOT request any more tools. "
-                "Respond ONLY with your final JSON analysis result."
-            )
+            state.add_user(_FINAL_ITERATION_NUDGE)
             logger.info(f"[{stage_name}] Final iteration - injected forcing guidance")
         elif iteration == soft_reminder_at and tools_enabled:
-            state.add_user(
-                "REMINDER: You are approaching the iteration limit. You have a few more iterations remaining. "
-                "Please start wrapping up your context collection and prepare to generate your final JSON output. "
-                "If you have gathered sufficient context, you may produce your JSON result now. "
-                "Otherwise, make only essential tool calls and then produce your final output."
-            )
+            state.add_user(_SOFT_REMINDER_NUDGE)
             logger.info(f"[{stage_name}] Soft reminder injected at iteration {iteration}")
 
 

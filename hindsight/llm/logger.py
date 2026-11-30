@@ -3,7 +3,9 @@
 Writes markdown transcripts of every LLM call to
 `{artifacts}/prompts_sent/{analyzer}/[{issue_n}/]stepN_{stage}.md`. This is
 the same on-disk layout as the legacy logger that lived on `Claude` as class
-statics.
+statics. Each transcript holds the system prompt, every request/response
+turn (including tool calls and their results), per-turn token usage, and the
+final extracted result.
 
 The "currently active conversation" is a **handle returned from
 `start_conversation()` and passed back into `record_turn()`/`finalize()`**,
@@ -19,7 +21,8 @@ Lifecycle:
   logger = ConversationLogger(artifacts_dir, analyzer="code_analysis")
   logger.clear_older_prompts()        # once per run
   logger.start_issue(issue_number=42) # before each function (optional)
-  conv = logger.start_conversation("context_collection", "MyClass.method")
+  conv = logger.start_conversation("context_collection", "MyClass.method",
+                                   system_prompt)
   logger.record_turn(conv, messages_sent, response_received)
   ...
   logger.finalize(conv, final_result=json_str)
@@ -61,6 +64,7 @@ class _Conversation:
     stage: str
     context_info: str
     started_at: str
+    system_prompt: Optional[str] = None
     turns: List[Dict[str, Any]] = field(default_factory=list)
     finalized: bool = False
 
@@ -139,31 +143,48 @@ class ConversationLogger:
     # ------------------------------------------------------------------
 
     @contextmanager
-    def conversation(self, stage: str, context_info: str = "") -> Iterator[_Conversation]:
+    def conversation(
+        self,
+        stage: str,
+        context_info: str = "",
+        system_prompt: Optional[str] = None,
+    ) -> Iterator[_Conversation]:
         """Context manager around one LLM run.
 
         Yields the conversation handle. Exiting the block without an
         explicit `finalize(handle, ...)` still flushes whatever turns were
         recorded so failures leave a transcript on disk.
         """
-        conv = self.start_conversation(stage, context_info)
+        conv = self.start_conversation(stage, context_info, system_prompt)
         try:
             yield conv
         finally:
             if not conv.finalized:
                 self.finalize(conv, final_result=None)
 
-    def start_conversation(self, stage: str, context_info: str = "") -> _Conversation:
+    def start_conversation(
+        self,
+        stage: str,
+        context_info: str = "",
+        system_prompt: Optional[str] = None,
+    ) -> _Conversation:
         """Begin a new conversation and return its handle.
 
         Callers pass the returned handle back into `record_turn()` and
         `finalize()`. Nothing about the active conversation is stored on
         the logger itself, so concurrent workers cannot trample each other.
+
+        `system_prompt` is sent out-of-band on every request (it is not part
+        of `messages`), so it is recorded once here and rendered above the
+        turns. Without it a transcript shows the model's answer but not the
+        schema and rules it was answering against, which is exactly what you
+        need when a response is missing a required field.
         """
         return _Conversation(
             stage=stage,
             context_info=context_info,
             started_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+            system_prompt=system_prompt,
         )
 
     def record_turn(
@@ -283,6 +304,11 @@ class ConversationLogger:
         parts.append(f"**Context:** {conv.context_info or 'N/A'}")
         parts.append(f"**Start Time:** {conv.started_at}")
         parts.append("---\n")
+
+        if conv.system_prompt:
+            parts.append("## SYSTEM PROMPT\n")
+            parts.append(f"```\n{conv.system_prompt}\n```\n")
+            parts.append("---\n")
 
         for i, turn in enumerate(conv.turns, 1):
             parts.append(f"## Turn {i}\n")

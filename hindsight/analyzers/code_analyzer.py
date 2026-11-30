@@ -92,6 +92,8 @@ from ..utils.issue_organizer_util import organize_issues_complete
 from ..utils.api_key_util import get_api_key
 from ..utils.config_util import ConfigValidationError, load_and_validate_config, get_api_key_from_config, get_llm_provider_type
 from ..core.errors import AnalyzerErrorCode, AnalysisResult
+from ..core.exceptions import ConfigurationError, FileReadError, JSONParseError, AnalysisError, HindsightError
+from .entrypoint_errors import AnalyzerResultError
 from ..core.constants import MAX_SUPPORTED_FILE_COUNT
 from ..utils.file_util import extract_function_context, get_artifacts_temp_file_path, read_json_file
 from ..utils.filtered_file_finder import FilteredFileFinder
@@ -571,11 +573,10 @@ class CodeAnalysisRunner(UnifiedIssueFilterMixin, ReportGeneratorMixin, Analysis
             call_tree_builder = None
 
         # --- Hooks into the legacy components ---
-        issue_filter = (
-            self.unified_issue_filter.filter_issues
-            if self.unified_issue_filter is not None
-            else None
-        )
+        # Pass the filter object itself (not the bound sync method) so the
+        # pipeline can dispatch to `afilter_issues` and run Level 2/3 on the
+        # session's shared client instead of a private one per level.
+        issue_filter = self.unified_issue_filter if self.unified_issue_filter is not None else None
 
         def _token_callback(input_tokens: int, output_tokens: int) -> None:
             """Bridge LLM-stack token usage into the legacy TokenTracker.
@@ -1015,28 +1016,24 @@ class CodeAnalysisRunner(UnifiedIssueFilterMixin, ReportGeneratorMixin, Analysis
                     artifacts_dir = output_provider.get_repo_artifacts_dir()
                     
                     # Initialize deduper with artifacts directory
-                    deduper = IssueDeduper(
+                    with IssueDeduper(
                         artifacts_dir=artifacts_dir,
                         analyzer_type="code_analysis",
                         threshold=config.get('dedupe_threshold', 0.85)
-                    )
-                    
-                    original_count = len(all_issues)
-                    all_issues = deduper.dedupe(all_issues)
-                    
-                    dedupe_stats = deduper.get_stats()
-                    self.logger.info(
-                        f"Deduplication: {dedupe_stats['total_input']} issues -> "
-                        f"{dedupe_stats['unique_output']} unique "
-                        f"({dedupe_stats['duplicates_removed']} duplicates removed: "
-                        f"{dedupe_stats['exact_matches']} exact, "
-                        f"{dedupe_stats['semantic_matches']} semantic)"
-                    )
-                    self.logger.info(f"Vector DB stored at: {dedupe_stats['db_path']}")
-                    
-                    # Cleanup deduper resources
-                    deduper.cleanup()
-                    
+                    ) as deduper:
+                        original_count = len(all_issues)
+                        all_issues = deduper.dedupe(all_issues)
+
+                        dedupe_stats = deduper.get_stats()
+                        self.logger.info(
+                            f"Deduplication: {dedupe_stats['total_input']} issues -> "
+                            f"{dedupe_stats['unique_output']} unique "
+                            f"({dedupe_stats['duplicates_removed']} duplicates removed: "
+                            f"{dedupe_stats['exact_matches']} exact, "
+                            f"{dedupe_stats['semantic_matches']} semantic)"
+                        )
+                        self.logger.info(f"Vector DB stored at: {dedupe_stats['db_path']}")
+
                 except Exception as e:
                     self.logger.warning(f"Issue deduplication failed, continuing with all issues: {e}")
 
@@ -1264,60 +1261,58 @@ class CodeAnalysisRunner(UnifiedIssueFilterMixin, ReportGeneratorMixin, Analysis
         from hindsight.dedupers.issue_tracking_deduper.issue_tracking_deduper.deduper.issue import Issue
 
         vector_store = VectorStore(db_path=str(vector_db_dir))
-        if vector_store.count() == 0:
-            self.logger.warning("Vector DB is empty after ingestion, skipping radar matching")
-            vector_store.close()
-            return all_issues
+        with vector_store:
+            if vector_store.count() == 0:
+                self.logger.warning("Vector DB is empty after ingestion, skipping radar matching")
+                return all_issues
 
-        embedding_generator = EmbeddingGenerator()
-        matcher = HybridMatcher(
-            vector_store=vector_store,
-            embedding_generator=embedding_generator,
-        )
-
-        issues_with_matches = 0
-        total_matches = 0
-
-        for idx, issue_dict in enumerate(all_issues):
-            key_parts = [
-                issue_dict.get('issue', ''),
-                issue_dict.get('file_path', ''),
-                issue_dict.get('function_name', ''),
-                str(issue_dict.get('lines', ''))
-            ]
-            issue_id = f"code_{idx}_{hashlib.md5('|'.join(key_parts).encode()).hexdigest()[:8]}"
-
-            deduper_issue = Issue(
-                id=issue_id,
-                title=issue_dict.get('issue', ''),
-                description=issue_dict.get('description', issue_dict.get('issue', '')),
-                file_path=issue_dict.get('file_path'),
-                function_name=issue_dict.get('function_name'),
-                severity=issue_dict.get('severity'),
-                category=issue_dict.get('category'),
+            embedding_generator = EmbeddingGenerator()
+            matcher = HybridMatcher(
+                vector_store=vector_store,
+                embedding_generator=embedding_generator,
             )
 
-            matches = matcher.find_matches(deduper_issue)
+            issues_with_matches = 0
+            total_matches = 0
 
-            if matches:
-                issues_with_matches += 1
-                total_matches += len(matches)
-                issue_dict['radar_matches'] = [
-                    {
-                        'issueId': m.issue_id,
-                        'issueUrl': m.issue_url,
-                        'issueTitle': m.issue_title,
-                        'hybridScore': m.hybrid_percentage,
-                        'confidenceLevel': m.confidence_level,
-                        'filePathScore': m.file_path_percentage,
-                        'functionNameScore': m.function_name_percentage,
-                        'cosineScore': m.cosine_similarity_percentage,
-                        'matchReasons': m.match_reasons,
-                    }
-                    for m in matches
+            for idx, issue_dict in enumerate(all_issues):
+                key_parts = [
+                    issue_dict.get('issue', ''),
+                    issue_dict.get('file_path', ''),
+                    issue_dict.get('function_name', ''),
+                    str(issue_dict.get('lines', ''))
                 ]
+                issue_id = f"code_{idx}_{hashlib.md5('|'.join(key_parts).encode()).hexdigest()[:8]}"
 
-        vector_store.close()
+                deduper_issue = Issue(
+                    id=issue_id,
+                    title=issue_dict.get('issue', ''),
+                    description=issue_dict.get('description', issue_dict.get('issue', '')),
+                    file_path=issue_dict.get('file_path'),
+                    function_name=issue_dict.get('function_name'),
+                    severity=issue_dict.get('severity'),
+                    category=issue_dict.get('category'),
+                )
+
+                matches = matcher.find_matches(deduper_issue)
+
+                if matches:
+                    issues_with_matches += 1
+                    total_matches += len(matches)
+                    issue_dict['radar_matches'] = [
+                        {
+                            'issueId': m.issue_id,
+                            'issueUrl': m.issue_url,
+                            'issueTitle': m.issue_title,
+                            'hybridScore': m.hybrid_percentage,
+                            'confidenceLevel': m.confidence_level,
+                            'filePathScore': m.file_path_percentage,
+                            'functionNameScore': m.function_name_percentage,
+                            'cosineScore': m.cosine_similarity_percentage,
+                            'matchReasons': m.match_reasons,
+                        }
+                        for m in matches
+                    ]
 
         self.logger.info(
             f"Radar deduplication complete: {issues_with_matches}/{len(all_issues)} issues "
@@ -1779,11 +1774,11 @@ class CodeAnalysisRunner(UnifiedIssueFilterMixin, ReportGeneratorMixin, Analysis
             min_function_body_length: int = 7,
             analysys_type: str = "entire_repo",
             function_filter: str = None,
-            num_functions_to_analyze: int = DEFAULT_NUM_FUNCTIONS_TO_ANALYZE,
+            num_functions_to_analyze: int = 500,
             force_in_process_ast: bool = False,
             use_parallel: bool = True,
             max_workers: int = None,
-            max_analysis_workers: int = 1):
+            max_analysis_workers: int = 4):
 
         """
         Main entry point for the Hindsight Analysis tool.
@@ -1801,11 +1796,11 @@ class CodeAnalysisRunner(UnifiedIssueFilterMixin, ReportGeneratorMixin, Analysis
             min_function_body_length: Minimum number of lines for a function to be analyzed
             analysys_type: Analysis strategy type (recently_modified, branch_based, entire_repo)
             function_filter: Path to JSON file containing functions to filter. When provided, only functions listed in this file will be analyzed. Required for recently_modified_files strategy.
-            num_functions_to_analyze: Maximum number of functions to analyze (default: 300)
+            num_functions_to_analyze: Maximum number of functions to analyze (default: 500)
             force_in_process_ast: Force AST generation to run in-process instead of using subprocess (default: False)
             use_parallel: Whether to use parallel processing for AST generation (default: True)
             max_workers: Maximum number of worker processes for parallel AST generation (default: None, uses system default)
-            max_analysis_workers: Number of functions analyzed concurrently — the LLM analysis fan-out. Sets config['max_analysis_workers'] (default: 1)
+            max_analysis_workers: Number of functions analyzed concurrently — the LLM analysis fan-out. Sets config['max_analysis_workers'] (default: 4)
         """
 
         computed_include_directories, computed_exclude_directories = self.merge_include_exclude_directories_from_config_and_params(config_dict, include_directories, exclude_directories)
@@ -1860,12 +1855,14 @@ class CodeAnalysisRunner(UnifiedIssueFilterMixin, ReportGeneratorMixin, Analysis
                 self.logger.error("ERROR: --function-filter is required when using --analysys_type recently_modified_files")
                 self.logger.error("The function filter JSON should have the same syntax as generated by git_recent_function_changes.py")
                 self.logger.error("Example: --function-filter /path/to/functions_modified.json")
-                sys.exit(1)
+                raise ConfigurationError(
+                    "--function-filter is required when using --analysys_type recently_modified_files"
+                )
 
             # Validate that the function filter file exists
             if not os.path.exists(function_filter):
                 self.logger.error(f"ERROR: Function filter file does not exist: {function_filter}")
-                sys.exit(1)
+                raise FileReadError(function_filter, "file does not exist")
 
             # Load and validate the function filter JSON
             try:
@@ -1876,12 +1873,16 @@ class CodeAnalysisRunner(UnifiedIssueFilterMixin, ReportGeneratorMixin, Analysis
                 if 'functions_modified' not in function_filter_data:
                     self.logger.error(f"ERROR: Invalid function filter JSON structure. Expected 'functions_modified' key in {function_filter}")
                     self.logger.error("The JSON should have the same syntax as generated by git_recent_function_changes.py")
-                    sys.exit(1)
+                    raise ConfigurationError(
+                        f"Invalid function filter JSON structure: expected 'functions_modified' key in {function_filter}"
+                    )
 
                 functions_modified = function_filter_data['functions_modified']
                 if not isinstance(functions_modified, dict):
                     self.logger.error(f"ERROR: 'functions_modified' should be a dictionary in {function_filter}")
-                    sys.exit(1)
+                    raise ConfigurationError(
+                        f"'functions_modified' should be a dictionary in {function_filter}"
+                    )
 
                 self.logger.info(f"Loaded function filter with {len(functions_modified)} functions from: {function_filter}")
 
@@ -1891,10 +1892,12 @@ class CodeAnalysisRunner(UnifiedIssueFilterMixin, ReportGeneratorMixin, Analysis
 
             except json.JSONDecodeError as e:
                 self.logger.error(f"ERROR: Invalid JSON in function filter file {function_filter}: {e}")
-                sys.exit(1)
+                raise JSONParseError(function_filter, str(e)) from e
+            except HindsightError:
+                raise
             except Exception as e:
                 self.logger.error(f"ERROR: Failed to load function filter file {function_filter}: {e}")
-                sys.exit(1)
+                raise FileReadError(function_filter, str(e)) from e
 
         # Update the instance file filter if provided or generated
         if file_filter is not None:
@@ -2024,11 +2027,7 @@ class CodeAnalysisRunner(UnifiedIssueFilterMixin, ReportGeneratorMixin, Analysis
             if file_count_result and file_count_result.is_error():
                 error_code = file_count_result.code
                 self.logger.error(f"[{error_code.value}] {file_count_result.message}")
-                print(f"\n❌ Analysis failed with error code: {error_code.value}")
-                print(f"Error: {file_count_result.message}")
-                if file_count_result.user_action:
-                    print(f"Action: {file_count_result.user_action}")
-                sys.exit(1)
+                raise AnalyzerResultError(error_code, file_count_result.message, file_count_result.user_action)
 
             # Step 2: AST Call Graph Generation (now uses enhanced exclusions from Step 1.5)
             self.logger.info("\n\n=== AST CALL GRAPH GENERATION ===")
@@ -2105,16 +2104,13 @@ class CodeAnalysisRunner(UnifiedIssueFilterMixin, ReportGeneratorMixin, Analysis
         except ConfigValidationError as e:
             error_code = AnalyzerErrorCode.ERROR_ANALYSIS_INVALID_CONFIG
             self.logger.error(f"[{error_code.value}] Configuration validation failed: {e}")
-            print(f"\n❌ Analysis failed with error code: {error_code.value}")
-            print(f"Error: {e}")
-            sys.exit(1)
+            raise AnalyzerResultError(error_code, f"Configuration validation failed: {e}") from e
+        except HindsightError:
+            raise
         except Exception as e:
             error_code = AnalyzerErrorCode.ERROR_INTERNAL_UNKNOWN
             self.logger.error(f"[{error_code.value}] Unexpected error: {e}")
-            print(f"\n❌ Analysis failed with error code: {error_code.value}")
-            print(f"Error: {e}")
-            traceback.print_exc()
-            sys.exit(1)
+            raise AnalyzerResultError(error_code, f"Unexpected error: {e}") from e
         finally:
             # Skip analytics session end - using centralized TokenTracker instead
             # self._end_analytics_session()
@@ -2209,18 +2205,20 @@ def _default_text_file_output(project_name: str) -> str:
 def _run_generate_from_text_file(args) -> None:
     """Re-render an HTML report from a Copy-All text dump.
 
-    Pure rendering path — no LLM, no AST, no artifacts cache. Exits the
-    process via sys.exit(1) on user-facing errors so the CLI keeps a single
-    failure mode regardless of where the error originates.
+    Pure rendering path — no LLM, no AST, no artifacts cache. Raises a typed
+    `HindsightError` on user-facing errors; `main()` maps it to the CLI's
+    single failure exit code regardless of where the error originates.
     """
     if args.generate_report_from_existing_issues:
         logger.error(
             "--generate-from-text-file and --generate-report-from-existing-issues are mutually exclusive"
         )
-        sys.exit(1)
+        raise ConfigurationError(
+            "--generate-from-text-file and --generate-report-from-existing-issues are mutually exclusive"
+        )
     if not os.path.isfile(args.generate_from_text_file):
         logger.error("Input text file not found: %s", args.generate_from_text_file)
-        sys.exit(1)
+        raise FileReadError(args.generate_from_text_file, "file not found")
 
     from ..report.text_file_issue_parser import parse_issues_text_file
 
@@ -2228,11 +2226,11 @@ def _run_generate_from_text_file(args) -> None:
         issues = parse_issues_text_file(args.generate_from_text_file)
     except ValueError as e:
         logger.error("Failed to parse text file: %s", e)
-        sys.exit(1)
+        raise AnalysisError(f"Failed to parse text file {args.generate_from_text_file}: {e}") from e
 
     if not issues:
         logger.error("No issues found in %s", args.generate_from_text_file)
-        sys.exit(1)
+        raise AnalysisError(f"No issues found in {args.generate_from_text_file}")
 
     project_name = (
         args.text_file_project_name
@@ -2248,6 +2246,21 @@ def _run_generate_from_text_file(args) -> None:
         analysis_type="Code Analysis",
     )
     logger.info("HTML report written to: %s", report_path)
+
+
+def _print_analysis_error(exc: HindsightError) -> None:
+    """Print the same user-facing diagnostic `run()` used to print itself
+    before raising. The caller (`main()`) maps the exception to an exit code."""
+    if isinstance(exc, AnalyzerResultError):
+        print(f"\n❌ Analysis failed with error code: {exc.error_code.value}")
+        print(f"Error: {exc}")
+        if exc.user_action:
+            print(f"Action: {exc.user_action}")
+    else:
+        print(f"\n❌ Analysis failed: {type(exc).__name__}")
+        print(f"Error: {exc}")
+        if not isinstance(exc, (ConfigurationError, FileReadError, JSONParseError)):
+            traceback.print_exc()
 
 
 def main():
@@ -2403,8 +2416,8 @@ EXAMPLES:
     parser.add_argument(
         "--num-functions-to-analyze",
         type=int,
-        default=DEFAULT_NUM_FUNCTIONS_TO_ANALYZE,
-        help=f"Maximum number of functions to analyze (default: {DEFAULT_NUM_FUNCTIONS_TO_ANALYZE}). If there are existing results, they count towards this limit."
+        default=500,
+        help="Maximum number of functions to analyze (default: 500). If there are existing results, they count towards this limit."
     )
     parser.add_argument(
         "--user-prompt",
@@ -2428,10 +2441,10 @@ EXAMPLES:
         help="Maximum number of worker processes for parallel AST generation (default: 4 or CPU count, whichever is smaller)"
     )
     parser.add_argument(
-        "--max-analysis-workers",
+        "--workers",
         type=int,
-        default=1,
-        help="Number of functions analyzed concurrently (LLM analysis fan-out). Overrides 'max_analysis_workers' in the config. Default: 1"
+        default=4,
+        help="Number of functions analyzed concurrently (LLM analysis fan-out). Overrides 'max_analysis_workers' in the config. Default: 4"
     )
 
     args = parser.parse_args()
@@ -2441,17 +2454,18 @@ EXAMPLES:
     # repository name. Exits before any analysis infra is set up.
     if args.generate_from_text_file:
         if not args.repo:
-            logger.error("Error: --repo is required when using --generate-from-text-file")
+            parser.error("--repo is required when using --generate-from-text-file")
+        try:
+            _run_generate_from_text_file(args)
+        except HindsightError as e:
+            _print_analysis_error(e)
             sys.exit(1)
-        _run_generate_from_text_file(args)
         sys.exit(0)
 
     if not args.config:
-        logger.error("Error: --config is required (unless using --generate-from-text-file)")
-        sys.exit(1)
+        parser.error("--config is required (unless using --generate-from-text-file)")
     if not args.repo:
-        logger.error("Error: --repo is required (unless using --generate-from-text-file)")
-        sys.exit(1)
+        parser.error("--repo is required (unless using --generate-from-text-file)")
 
     # Create runner instance
     runner = CodeAnalysisRunner()
@@ -2531,24 +2545,28 @@ EXAMPLES:
     if args.user_prompt:
         runner.set_user_provided_prompts(args.user_prompt)
 
-    runner.run(config_dict=config,
-                repo_path=args.repo,
-                out_dir=args.out_dir,
-                force_recreate_ast=args.force_recreate_ast,
-                force_llm_analysis=args.force_llm_analysis,
-                file_filter=args.file_filter,
-                exclude_directories=args.exclude_directories,
-                include_directories=args.include_directories,
-                exclude_files=args.exclude_files,
-                min_function_body_length=args.min_function_body_length,
-                analysys_type=args.analysys_type,
-                function_filter=args.function_filter,
-                num_functions_to_analyze=args.num_functions_to_analyze,
-                force_in_process_ast=args.force_in_process_ast,
-                use_parallel=not args.no_parallel,
-                max_workers=args.max_ast_workers,
-                max_analysis_workers=args.max_analysis_workers,
-                )
+    try:
+        runner.run(config_dict=config,
+                    repo_path=args.repo,
+                    out_dir=args.out_dir,
+                    force_recreate_ast=args.force_recreate_ast,
+                    force_llm_analysis=args.force_llm_analysis,
+                    file_filter=args.file_filter,
+                    exclude_directories=args.exclude_directories,
+                    include_directories=args.include_directories,
+                    exclude_files=args.exclude_files,
+                    min_function_body_length=args.min_function_body_length,
+                    analysys_type=args.analysys_type,
+                    function_filter=args.function_filter,
+                    num_functions_to_analyze=args.num_functions_to_analyze,
+                    force_in_process_ast=args.force_in_process_ast,
+                    use_parallel=not args.no_parallel,
+                    max_workers=args.max_ast_workers,
+                    max_analysis_workers=args.workers,
+                    )
+    except HindsightError as e:
+        _print_analysis_error(e)
+        sys.exit(1)
 
     # Generate report after analysis completes (for standalone usage)
     logger.info("\n\n=== REPORT GENERATION ===")

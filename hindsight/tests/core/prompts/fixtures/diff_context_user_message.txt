@@ -1,0 +1,69 @@
+## Function Being Analyzed
+
+**Function**: `MyClass.doWork`
+**File**: `Sources/MyClass.swift`
+**Affected Reason**: modified
+**Changed Lines**: 10, 11, 12
+
+### Function Code
+```
+func doWork() {
+    print(1)
+}
+```
+
+## Data Types Used
+Each type below lists all known definition sites (file + line range). Full body is inlined when ≤300 lines; otherwise fetch it via `getFileContentByLines` using the listed range.
+
+### `Widget`
+**Defined in**: `Sources/Widget.swift` (lines 1-5)
+```
+struct Widget {}
+```
+
+### `Gadget`
+**Defined in**: `Sources/Gadget.swift` (lines 1-3)
+```
+struct Gadget {}
+```
+**Also defined in**:
+- `Sources/Gadget2.swift` (lines 10-12)
+
+## Constants Used
+The following constants are used by this function:
+- `MAX_RETRIES`: 3
+- `TIMEOUT`: 30.0
+
+## Functions Called by This Function
+**Note**: All invoked functions are shown. [MODIFIED] indicates the function was changed in this diff.
+
+### helper (Sources/Helper.swift:5-9) [MODIFIED]
+```
+func helper() {}
+```
+
+### util (Sources/Util.swift:1-3) [UNCHANGED]
+
+## Functions That Call This Function
+**Note**: All invoking functions are shown. [MODIFIED] indicates the function was changed in this diff.
+
+### caller (Sources/Caller.swift:20-25) [UNCHANGED]
+```
+func caller() { doWork() }
+```
+
+## Wider Change Context
+This function is part of a commit that modifies 2 files:
+- `Sources/MyClass.swift` (this file)
+- `Sources/Helper.swift` 
+
+## Analysis Instructions
+
+1. Focus on the changed lines (marked with + or -)
+2. Consider how changes affect the function's behavior
+3. Check if changes are consistent with related functions
+4. Report issues ONLY on changed lines when possible
+
+🎯 **IMPORTANT**: When reporting line numbers, focus on the actually changed lines (lines with + prefix) to ensure your findings can be properly commented on in the pull request.
+
+🔥 **CRITICAL JSON OUTPUT REMINDER**: Your final response MUST be a valid JSON array starting with `[` and ending with `]`. No markdown, no explanatory text - ONLY the JSON array.

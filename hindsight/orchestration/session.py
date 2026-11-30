@@ -123,9 +123,10 @@ class AnalysisSession:
 
         `knowledge_subject` binds the 4 knowledge tools (`recallByFunction`,
         `recallByFile`, `recallByTopic`, `recordLearning`) to a single
-        subject — `'code'`, `'trace'`, or `'diff'`. The LLM never sees the
-        subject; it's fixed at registration time so a code-pipeline session
-        can never accidentally write into the trace subject.
+        subject — `'code'`, `'trace'`, `'diff'`, or `'spindump'`. The LLM
+        never sees the subject; it's fixed at registration time so a
+        code-pipeline session can never accidentally write into the trace
+        subject.
         """
         ctx.ensure_directories()
 
@@ -135,7 +136,8 @@ class AnalysisSession:
                 model=ctx.model,
                 max_tokens=ctx.max_tokens,
                 api_key=ctx.api_key,
-            )
+            ),
+            max_workers=ctx.max_workers,
         )
         conv_logger = ConversationLogger(ctx.artifacts_dir, analyzer=analyzer_name)
         tool_ctx = ToolContext(

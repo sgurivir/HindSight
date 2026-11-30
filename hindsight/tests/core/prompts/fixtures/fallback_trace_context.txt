@@ -1,0 +1,10 @@
+CRITICAL: Your previous response did not contain a valid trace context bundle.
+
+You MUST respond with ONLY a valid JSON OBJECT containing a `call_path` key — a list of function-name strings ordered top-most caller → leaf.
+
+### Required schema
+```json
+{ "call_path": ["string", "string", "string"] }
+```
+
+Your response MUST start with `{` and end with `}`. Return JSON ONLY.

@@ -12,8 +12,8 @@ Public surface:
                        RunCompletedEvent, RunFailedEvent
     Selectors:         select_functions, FunctionFilters, FunctionWorkItem
                        select_affected_functions, AffectedFunction
-    Pipelines (Step 3 stubs, filled in Steps 4-6):
-                       CodePipeline, DiffPipeline, TracePipeline
+    Pipelines:         CodePipeline, DiffPipeline, TracePipeline,
+                       PerfPipeline, SpindumpPipeline
 """
 
 from __future__ import annotations
@@ -53,6 +53,14 @@ from .pipeline_perf import (
     PerfRunSummary,
     perf_function_checksum,
 )
+from .pipeline_spindump import (
+    DEFAULT_SPINDUMP_CATEGORY,
+    SPINDUMP_CATEGORIES,
+    SpindumpPipeline,
+    SpindumpRunSummary,
+    SpindumpWork,
+    normalize_spindump_category,
+)
 from .pipeline_trace import (
     TracePipeline,
     TraceRunSummary,
@@ -60,7 +68,7 @@ from .pipeline_trace import (
 )
 from .result_sink import AsyncResultSink, PublishOutcome, ResultPublisher
 from .session import AnalysisSession
-from .worker import WorkerOutcome, bounded_gather, summarize
+from ..llm import WorkerOutcome, bounded_gather, summarize
 
 __all__ = [
     "AffectedFunction",
@@ -89,11 +97,17 @@ __all__ = [
     "RunCompletedEvent",
     "RunFailedEvent",
     "RunStartedEvent",
+    "SPINDUMP_CATEGORIES",
+    "DEFAULT_SPINDUMP_CATEGORY",
+    "SpindumpPipeline",
+    "SpindumpRunSummary",
+    "SpindumpWork",
     "TracePipeline",
     "TraceRunSummary",
     "TraceWork",
     "WorkerOutcome",
     "bounded_gather",
+    "normalize_spindump_category",
     "get_function_line_count",
     "perf_function_checksum",
     "select_affected_functions",

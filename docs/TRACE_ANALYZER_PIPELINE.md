@@ -412,7 +412,7 @@ DEFAULT_MAX_TOKENS = 3000
 {
   "api_key": "...",
   "api_end_point": "...",
-  "model": "claude-3-5-sonnet-...",
+  "model": "claude-sonnet-4-5-...",
   "llm_provider_type": "aws_bedrock",
   "exclude_directories": ["node_modules", "venv", ...],
   "num_traces_to_analyze": 50,

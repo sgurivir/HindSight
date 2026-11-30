@@ -1,0 +1,10 @@
+CRITICAL: Your previous response did not contain a valid context summary.
+
+You MUST respond with ONLY a valid JSON OBJECT containing an `additional_context` key whose value is an ENGLISH prose description (a few short paragraphs) of the reusable facts you gathered: data-type definitions, values/meaning of key constants, behavior of any stubbed functions, and cross-cutting invariants (threading, ownership, lifecycle, ordering). Do NOT list bug findings. An empty string is valid if the tree already contained everything.
+
+### Required schema
+```json
+{ "additional_context": "string — plain-English description; refer to real types, functions, files, and line numbers" }
+```
+
+Your response MUST start with `{` and end with `}`. Return JSON ONLY — no markdown, no prose outside the JSON.

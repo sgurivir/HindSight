@@ -1,0 +1,5 @@
+I checked the proposed fix against the call path and it does not hold up:
+
+```json
+{"valid": false, "low_confidence": true, "reason": "The fix only guards the leaf frame; the caller two levels up still races on the same field."}
+```

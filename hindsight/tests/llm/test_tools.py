@@ -19,10 +19,9 @@ from hindsight.llm.tools import (
     get_file_content_by_lines_tool,
     get_implementation_tool,
     list_files_tool,
-    normalize_parameters,
     read_file_tool,
     run_terminal_cmd_tool,
-    validate_tool_parameters,
+    validate_tool_arguments,
 )
 
 
@@ -46,24 +45,44 @@ def test_schemas_define_every_tool():
     }
 
 
-def test_normalize_parameters_renames_aliases():
-    assert normalize_parameters("readFile", {"file_path": "x"}) == {"path": "x"}
-    assert normalize_parameters("getFileContentByLines", {"start_line": 1, "end_line": 5}) == {
-        "startLine": 1,
-        "endLine": 5,
-    }
-    assert normalize_parameters("getImplementation", {"class_name": "Foo"}) == {"name": "Foo"}
+def test_validate_tool_arguments_renames_aliases():
+    normalized, err = validate_tool_arguments("readFile", {"file_path": "x"})
+    assert err is None and normalized == {"path": "x"}
+    normalized, err = validate_tool_arguments(
+        "getFileContentByLines", {"path": "x", "start_line": 1, "end_line": 5}
+    )
+    assert err is None and normalized == {"path": "x", "startLine": 1, "endLine": 5}
+    normalized, err = validate_tool_arguments("getImplementation", {"class_name": "Foo"})
+    assert err is None and normalized == {"name": "Foo"}
 
 
-def test_validate_tool_parameters_required_and_types():
-    ok, _ = validate_tool_parameters("readFile", {"path": "x"})
-    assert ok
-    ok, err = validate_tool_parameters("readFile", {})
-    assert not ok and "Missing required parameter: path" in err
-    ok, err = validate_tool_parameters("readFile", {"path": 123})
-    assert not ok and "must be a string" in err
-    ok, err = validate_tool_parameters("getFileContentByLines", {"path": "x", "startLine": "1", "endLine": 5})
-    assert not ok and "must be an integer" in err
+def test_validate_tool_arguments_required_and_types():
+    _, err = validate_tool_arguments("readFile", {"path": "x"})
+    assert err is None
+    _, err = validate_tool_arguments("readFile", {})
+    assert err is not None and "Missing required parameter: path" in err
+    _, err = validate_tool_arguments("readFile", {"path": 123})
+    assert err is not None and "must be a string" in err
+    normalized, err = validate_tool_arguments(
+        "getFileContentByLines", {"path": "x", "startLine": "1", "endLine": 5}
+    )
+    # pydantic's lax mode coerces a numeric string to int for an int field —
+    # more tolerant than the legacy strict `isinstance` check.
+    assert err is None and normalized["startLine"] == 1
+    _, err = validate_tool_arguments(
+        "getFileContentByLines", {"path": "x", "startLine": "first", "endLine": 5}
+    )
+    assert err is not None and "must be an integer" in err
+
+
+def test_validate_tool_arguments_ignores_and_logs_unknown_keys(caplog):
+    import logging
+
+    with caplog.at_level(logging.DEBUG, logger="hindsight.llm.tools.schemas"):
+        normalized, err = validate_tool_arguments("readFile", {"path": "x", "bogus": "y"})
+    assert err is None
+    assert "bogus" not in normalized
+    assert any("bogus" in record.message for record in caplog.records)
 
 
 # ----------------------------------------------------------------------

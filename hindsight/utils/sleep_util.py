@@ -4,6 +4,7 @@ Sleep prevention utilities for macOS
 Provides context managers and functions to prevent Mac from sleeping during long-running operations
 """
 
+import os
 import sys
 import signal
 import subprocess
@@ -32,7 +33,12 @@ class SleepPrevention:
         self.caffeinate_process: Optional[subprocess.Popen] = None
 
     def _build_caffeinate_args(self) -> list:
-        """Build caffeinate command arguments based on settings."""
+        """Build caffeinate command arguments based on settings.
+
+        Includes `-w <pid>` for the current process so caffeinate exits on
+        its own once the parent process dies, even on SIGTERM/SIGKILL where
+        no `finally` block runs to stop it explicitly.
+        """
         args = ['caffeinate']
 
         flags = ''
@@ -45,6 +51,9 @@ class SleepPrevention:
 
         if flags:
             args.append(f'-{flags}')
+
+        args.append('-w')
+        args.append(str(os.getpid()))
 
         return args
 

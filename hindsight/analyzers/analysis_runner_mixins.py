@@ -157,7 +157,7 @@ class PublisherSubscriberMixin:
             output_base_dir: Base output directory
         """
         # Import here to avoid circular imports
-        from results_store.code_analysis_publisher import CodeAnalysisResultsPublisher
+        from ..results_store.code_analysis_publisher import CodeAnalysisResultsPublisher
         
         # Ensure we have the required attributes
         if not hasattr(self, 'results_publisher'):
@@ -202,7 +202,7 @@ class PublisherSubscriberMixin:
         This is the common implementation used by TraceAnalysisRunner.
         """
         # Import here to avoid circular imports
-        from results_store.trace_analysis_publisher import TraceAnalysisResultsPublisher
+        from ..results_store.trace_analysis_publisher import TraceAnalysisResultsPublisher
         
         # Ensure we have the required attributes
         if not hasattr(self, 'results_publisher'):
@@ -246,8 +246,8 @@ class PublisherSubscriberMixin:
             output_base_dir: Base output directory
         """
         # Import here to avoid circular imports
-        from results_store.code_analysis_publisher import CodeAnalysisResultsPublisher
-        from results_store.code_analysys_results_local_fs_subscriber import CodeAnalysysResultsLocalFSSubscriber
+        from ..results_store.code_analysis_publisher import CodeAnalysisResultsPublisher
+        from ..results_store.code_analysys_results_local_fs_subscriber import CodeAnalysysResultsLocalFSSubscriber
         
         # Ensure we have the required attributes
         if not hasattr(self, 'results_publisher'):

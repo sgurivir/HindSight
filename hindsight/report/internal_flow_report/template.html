@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>HindSight internal flow report</title>
+    <style>
+__SHARED_CSS__
+
+        /* Internal flow report additions */
+        .callout--locations {
+            background: #f5f5f7;
+        }
+
+        .evidence-list {
+            margin: .5rem 0 0 1.25rem;
+            font-size: .9rem;
+            line-height: 1.6;
+        }
+
+        .evidence-list li {
+            word-break: break-word;
+        }
+
+        .evidence-list .evidence-role {
+            font-size: .75rem;
+            font-weight: 600;
+            color: #6e6e73;
+            margin-left: 6px;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+        }
+
+        .evidence-list .evidence-detail,
+        .evidence-list .evidence-location {
+            display: block;
+            font-size: .8rem;
+            color: #6e6e73;
+        }
+
+        .kv code {
+            word-break: break-all;
+        }
+    </style>
+</head>
+<body>
+    <div class="sidebar">
+        <h3>HindSight</h3>
+        <div class="sidebar-item active" data-directory="all">
+            <span class="sidebar-item-text">All Issues</span>
+            <span class="sidebar-count">(__TOTAL__)</span>
+        </div>
+        __SIDEBAR_ITEMS__
+    </div>
+
+    <div class="main-content">
+        <div class="container">
+            <div class="header">
+                <h1>Internal Flow Analysis</h1>
+                <div style="display: flex; align-items: center; font-size: 1.1em; opacity: 0.8;">
+                    <span style="flex: 1;"><strong>Repository:</strong> __REPOSITORY__</span>
+                    <span style="display: flex; align-items: center; justify-content: flex-end;">
+                        <strong>Date:</strong>&nbsp;__DATE__
+                        <button class="copy-btn" onclick="copyAllIssues()" style="margin-left: 15px;">Copy All</button>
+                    </span>
+                </div>
+            </div>
+
+            __FAILED_NOTICE__
+
+            <div class="stats-grid">
+                <div class="stat-card"><div class="stat-number total">__TOTAL__</div><div class="stat-label">Issues</div></div>
+                <div class="stat-card"><div class="stat-number low">__CONFIRMED__</div><div class="stat-label">Confirmed</div></div>
+                <div class="stat-card"><div class="stat-number medium">__NEEDS_REVIEW__</div><div class="stat-label">Needs Review</div></div>
+                <div class="stat-card"><div class="stat-number">__DATA_ITEM_COUNT__</div><div class="stat-label">Data Items</div></div>
+                <div class="stat-card"><div class="stat-number">__CATEGORY_COUNT__</div><div class="stat-label">Categories</div></div>
+            </div>
+
+            <div class="filters">
+                <div class="filter-group">
+                    <button class="filter-btn active" data-category="all" data-label="All Issues">All Issues (__TOTAL__)</button>
+                    __CATEGORY_FILTERS__
+                    <span class="filter-separator"></span>
+                    <button class="filter-btn" data-review="confirmed" data-label="Confirmed">Confirmed (__CONFIRMED__)</button>
+                    <button class="filter-btn" data-review="needs_review" data-label="Needs Review">Needs Review (__NEEDS_REVIEW__)</button>
+                    __PAGINATION_CONTROLS__
+                </div>
+            </div>
+
+            <div class="issues-container" id="issuesContainer">
+                <!-- Issues are populated by JavaScript -->
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const issuesData = __ISSUES_JSON__;
+
+__SHARED_JS__
+
+        let currentFilters = { category: 'all', review: 'all' };
+
+        function renderEvidence(evidence) {
+            if (!evidence || evidence.length === 0) return '';
+            const items = evidence.map(e => `<li><code>${escapeHtml(e.function || '')}</code>` +
+                (e.role ? `<span class="evidence-role">${escapeHtml(formatLabel(e.role))}</span>` : '') +
+                (e.file ? `<span class="evidence-location">${escapeHtml(formatLocation(e.file, e.line))}</span>` : '') +
+                (e.detail ? `<span class="evidence-detail">${escapeHtml(e.detail)}</span>` : '') +
+                `</li>`).join('');
+            return `<details class="callout callout--evidence">` +
+                `<summary>Evidence (${evidence.length})</summary><ul class="evidence-list">${items}</ul></details>`;
+        }
+
+        function renderLocations(locations, mergedCount) {
+            if (!locations || mergedCount <= 1) return '';
+            const items = locations.map(l => `<li>${escapeHtml(formatLocation(l.file, l.line))}</li>`).join('');
+            return `<details class="callout callout--locations">` +
+                `<summary>Merged Locations (${mergedCount})</summary><ul class="evidence-list">${items}</ul></details>`;
+        }
+
+        function renderIssueTile(issue, index) {
+            const confidence = `${Math.round((issue.confidence || 0) * 100)}%`;
+            const reviewBadge = issue.needs_review ? '<span class="badge badge--review">NEEDS REVIEW</span>' : '';
+
+            return `
+                <section class="issue">
+                    <header class="issue__head">
+                        <h2 class="issue__file">${escapeHtml(fileName(issue.file))}<button class="copy-btn" onclick="copyIssueToClipboard(${index})">Copy</button></h2>
+                        <span class="issue__badges">
+                            <span class="badge badge--warning">${escapeHtml(formatLabel(issue.category).toUpperCase())}</span>
+                            ${reviewBadge}
+                        </span>
+                    </header>
+
+                    <div class="issue__meta">
+                        <dl class="kv">
+                            <div><dt>Data Item</dt><dd><code>${escapeHtml(issue.data_item)}</code></dd></div>
+                            <div><dt>Line</dt><dd>${escapeHtml(issue.line || 'N/A')}</dd></div>
+                            <div><dt>Confidence</dt><dd>${confidence}</dd></div>
+                            ${issue.verdict ? `<div><dt>Verdict</dt><dd>${escapeHtml(formatLabel(issue.verdict))}</dd></div>` : ''}
+                        </dl>
+                    </div>
+
+                    <article class="issue__body">
+                        <h3 class="issue__title">${escapeHtml(issue.summary)}</h3>
+
+                        ${issue.failure_scenario ? `
+                        <details class="callout callout--impact" open>
+                            <summary>Failure Scenario</summary>
+                            <p>${escapeHtml(issue.failure_scenario)}</p>
+                        </details>` : ''}
+
+                        ${renderReproductionSteps(issue.reproduction_steps)}
+                        ${renderEvidence(issue.evidence)}
+                        ${renderLocations(issue.locations, issue.merged_count)}
+                    </article>
+                </section>
+            `;
+        }
+
+        function issueAsText(issue) {
+            const lines = [
+                `${formatLabel(issue.category)}: ${issue.summary}`,
+                `Location: ${formatLocation(issue.file, issue.line) || 'unknown'}`,
+                `Data item: ${issue.data_item}`,
+                `Confidence: ${Math.round((issue.confidence || 0) * 100)}%` + (issue.needs_review ? ' (needs review)' : ''),
+            ];
+            if (issue.failure_scenario) lines.push('', `Failure scenario: ${issue.failure_scenario}`);
+            lines.push(...reproductionStepsAsText(issue.reproduction_steps));
+            if ((issue.evidence || []).length) lines.push('', 'Evidence:');
+            (issue.evidence || []).forEach(e => lines.push(
+                `- ${e.function || ''}${e.role ? ` (${e.role})` : ''}` +
+                `${e.file ? ` ${formatLocation(e.file, e.line)}` : ''}${e.detail ? `: ${e.detail}` : ''}`
+            ));
+            return lines.join('\n');
+        }
+
+        function copyIssueToClipboard(index) {
+            copyText(issueAsText(reportGrid.shown[index]), event.target);
+        }
+
+        function copyAllIssues() {
+            const text = reportGrid.filtered.map(issueAsText).join('\n\n' + '='.repeat(60) + '\n\n');
+            copyText(text, event.target);
+        }
+
+        function matchesFilters(issue) {
+            if (currentFilters.category !== 'all' && issue.category !== currentFilters.category) return false;
+            if (currentFilters.review === 'confirmed' && issue.needs_review) return false;
+            if (currentFilters.review === 'needs_review' && !issue.needs_review) return false;
+            return true;
+        }
+
+        // Counts on the filter buttons follow the directory selected in the sidebar
+        function updateCounts() {
+            const inDirectory = issuesData.issues.filter(inSelectedDirectory);
+            document.querySelectorAll('.filter-btn').forEach(btn => {
+                const category = btn.getAttribute('data-category');
+                const review = btn.getAttribute('data-review');
+                let count = inDirectory.length;
+                if (category && category !== 'all') count = inDirectory.filter(i => i.category === category).length;
+                if (review === 'confirmed') count = inDirectory.filter(i => !i.needs_review).length;
+                if (review === 'needs_review') count = inDirectory.filter(i => i.needs_review).length;
+                btn.textContent = `${btn.getAttribute('data-label')} (${count})`;
+            });
+        }
+
+        // Category buttons: one active at a time
+        document.querySelectorAll('.filter-btn[data-category]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                document.querySelectorAll('.filter-btn[data-category]').forEach(b => b.classList.remove('active'));
+                btn.classList.add('active');
+                currentFilters.category = btn.getAttribute('data-category');
+                showFirstPage();
+            });
+        });
+
+        // Review buttons: toggle; clicking the active one shows all issues again
+        document.querySelectorAll('.filter-btn[data-review]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const value = btn.getAttribute('data-review');
+                const turnOff = currentFilters.review === value;
+                document.querySelectorAll('.filter-btn[data-review]').forEach(b => b.classList.remove('active'));
+                if (!turnOff) btn.classList.add('active');
+                currentFilters.review = turnOff ? 'all' : value;
+                showFirstPage();
+            });
+        });
+
+        initReportGrid({
+            items: issuesData.issues,
+            fileOf: issue => issue.file,
+            matches: matchesFilters,
+            renderTile: renderIssueTile,
+            onDirectoryChange: updateCounts,
+        });
+    </script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+CRITICAL: Your previous response did not contain a valid performance context bundle.
+
+You MUST respond with ONLY a valid JSON OBJECT including `call_path` (list of function names) AND `functions` (map keyed by name).
+
+### Required schema
+```json
+{
+  "call_path": ["FuncA", "FuncB"],
+  "functions": { "FuncA": { "body": "string", "file": "string", "line": 0 } }
+}
+```
+
+Your response MUST start with `{` and end with `}`. Return JSON ONLY.

@@ -1,0 +1,75 @@
+Date/Time:        2026-07-27 12:16:43.539 -0700
+End time:         2026-07-27 12:16:53.534 -0700
+OS Version:       Watch OS 27.2 (Build 24S53)
+Architecture:     arm64e.x1
+Report Version:   73
+
+Duration:         9.99s
+Steps:            500 (20ms sampling interval)
+
+------------------------------------------------------------
+Heavy format: stacks are sorted by count
+Use -i and -timeline to re-report with chronological sorting
+------------------------------------------------------------
+
+
+
+Process:          abm-helper [208]
+UUID:             1D1106B1-1111-2222-3333-444455556666
+Path:             /System/Library/PrivateFrameworks/ABMHelper.framework/Support/abm-helper
+Identifier:       com.apple.abm.helper
+Architecture:     arm64e
+Parent:           launchd [1]
+Num samples:      500 (1-500)
+CPU Time:         0.012s (19.3M cycles, 22.2M instructions, 0.87c/i, 1.60GHz avg)
+Num threads:      3
+
+  Thread 0xcb3    DispatchQueue "com.apple.main-thread"(1)    500 samples (1-500)    priority 31 (base 31)    cpu time <0.001s (643.9K cycles, 693.8K instructions, 0.93c/i, 1.37GHz avg)    last ran 0.319s ago
+  500  start + 6616 (dyld + 21944) [0x19e4df5b8]
+    500  ??? (abm-helper + 4604) [0x1022511fc]
+      500  CFRunLoopRun + 64 (CoreFoundation + 908320) [0x19e730c20]
+        498  __CFRunLoopRun + 596 (CoreFoundation + 238500) [0x19e68d3a4]
+          498  __CFRunLoopServiceMachPort + 160 (CoreFoundation + 83888) [0x19e6a37b0]
+           *498  ipc_mqueue_receive_continue + 0 (mach.development.t8150 + 244896) [0xfffffff00a41ffec]
+        2    __CFRUNLOOP_IS_SERVICING_THE_MAIN_DISPATCH_QUEUE__ + 16 (CoreFoundation + 300812) [0x19e69c68c]
+          2    abm::HelperServerInternal::isBusy() + 208 (ABMHelper + 7612) [0x102261dbc]
+            2    _dispatch_group_wait_slow + 60 (libdispatch.dylib + 45012) [0x19e4f19d4]
+             *2    ulock_wait + 8 (mach.development.t8150 + 12044) [0xfffffff00a3eaf0c]
+
+  Thread 0xf73    Thread name "ABM.Trace.RunLoop"    500 samples (1-500)    priority 31 (base 31)    last ran 2796.605s ago
+  500  _pthread_start + 136 (libsystem_pthread.dylib + 2332) [0x19e59291c]
+    500  ABMTraceRunLoopMain + 40 (ABMHelper + 1548616) [0x27276d148]
+      500  __CFRunLoopRun + 596 (CoreFoundation + 238500) [0x19e68d3a4]
+        500  __CFRunLoopServiceMachPort + 160 (CoreFoundation + 83888) [0x19e6a37b0]
+         *500  ipc_mqueue_receive_continue + 0 (mach.development.t8150 + 244896) [0xfffffff00a41ffec]
+
+  Thread 0x1a04    Thread name "ABM.Encoder"    120 samples (1-120)    priority 31 (base 31)    cpu time 0.410s (410.0M cycles, 500.1M instructions, 0.82c/i, 1.60GHz avg)
+  120  _pthread_start + 136 (libsystem_pthread.dylib + 2332) [0x19e59291c]
+    120  -[ABMSampleEncoder _encodeLoop] + 44 (ABMHelper + 990012) [0x272700abc]
+      118  ABMSampleStoreAppend + 512 (ABMHelper + 771120) [0x2726cb3f0]
+        118  <patched truncated backtrace>
+      2    ??? (ABMHelper + 55120) [0x27266d750] (runnable)
+
+  Binary Images:
+           0x102250000 -        0x10225bfff  abm-helper (1583)                        <1D1106B1-1111-2222-3333-444455556666>             /System/Library/PrivateFrameworks/ABMHelper.framework/Support/abm-helper
+           0x272660000 -        0x2727f4fff  ABMHelper (100)                          <2D2206B2-1111-2222-3333-444455556666>             /System/Library/PrivateFrameworks/ABMHelper.framework/ABMHelper
+           0x19e4da000 -        0x19e57ffff  dyld (27061.3)                           <B9644011-CD72-396D-87BB-EB434B85334F>             /usr/lib/dyld
+           0x19e5f0000 -        0x19ea0bfff  com.apple.CoreFoundation 6.9 (5027.0.66) <3A1EA08E-C202-33AC-9FCF-1B816EC916FD>             /System/Library/Frameworks/CoreFoundation.framework/CoreFoundation
+   *0xfffffff00a3e8000 - 0xfffffff00af97fff  mach.development.t8150 (27.2.0)          <13C9F919-5C15-3812-B0FB-9ED0165AF571>__TEXT_EXEC  /mach.development.t8150
+
+
+Process:          runningboardd [92] (suspended)
+UUID:             3E3306C3-1111-2222-3333-444455556666
+Path:             /usr/libexec/runningboardd
+Architecture:     arm64e
+Num samples:      500 (1-500)
+Num threads:      1
+
+  Thread 0x2c1    500 samples (1-500)    priority 4 (base 4)    last ran 936.204s ago
+  500  start_wqthread + 8 (libsystem_pthread.dylib + 6320) [0x19e5938b0]
+    500  _pthread_wqthread + 288 (libsystem_pthread.dylib + 10416) [0x19e5948b0]
+     *500  workq_unpark_continue + 0 (mach.development.t8150 + 100200) [0xfffffff00a400768]
+
+  Binary Images:
+           0x104a00000 -        0x104a3ffff  runningboardd (1)                        <3E3306C3-1111-2222-3333-444455556666>             /usr/libexec/runningboardd
+   *0xfffffff00a3e8000 - 0xfffffff00af97fff  mach.development.t8150 (27.2.0)          <13C9F919-5C15-3812-B0FB-9ED0165AF571>             /mach.development.t8150

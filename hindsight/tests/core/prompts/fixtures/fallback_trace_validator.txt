@@ -1,0 +1,10 @@
+CRITICAL: Your previous response did not contain a valid verdict.
+
+You MUST respond with ONLY a valid JSON OBJECT containing at minimum a boolean `valid`. Include `low_confidence: true` if you lack context to judge, plus a string `reason`.
+
+### Required schema
+```json
+{ "valid": true, "low_confidence": false, "reason": "string" }
+```
+
+Your response MUST start with `{` and end with `}`. Return JSON ONLY.

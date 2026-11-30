@@ -88,12 +88,35 @@ class TestPathDiscoveryBasic(unittest.TestCase):
         self.assertEqual(len(flows), 1)
         self.assertEqual(flows[0]["path"], ["A", "B", "C", "D"])
 
-    def test_no_path_when_source_is_sink(self):
-        """A source that is also a sink should not produce a zero-length path."""
+    def test_source_that_is_sink_produces_zero_length_flow(self):
+        """A source that is also a sink produces a zero-length flow."""
         g = _build_linear_graph()
         pd = PathDiscovery(g, max_path_depth=10)
         flows = pd.discover_paths({"A"}, {"A": "process_execution"})
-        self.assertEqual(len(flows), 0)
+        self.assertEqual(len(flows), 1)
+        self.assertEqual(flows[0]["source"], "A")
+        self.assertEqual(flows[0]["sink"], "A")
+        self.assertEqual(flows[0]["path"], ["A"])
+        self.assertEqual(flows[0]["path_length"], 0)
+
+    def test_search_continues_past_first_sink(self):
+        """A sink does not stop the search; deeper sinks are found too."""
+        g = CallGraph()
+        g.add_edge("source", "logWrapper")
+        g.add_edge("logWrapper", "copyHelper")
+        pd = PathDiscovery(g, max_path_depth=10)
+        flows = pd.discover_paths(
+            {"source"},
+            {"logWrapper": "logging_with_user_data", "copyHelper": "memory_operation"},
+        )
+        paths = [f["path"] for f in flows]
+        self.assertEqual(paths, [["source", "logWrapper"], ["source", "logWrapper", "copyHelper"]])
+
+    def test_search_past_sink_respects_max_depth(self):
+        g = _build_linear_graph()
+        pd = PathDiscovery(g, max_path_depth=2)
+        flows = pd.discover_paths({"A"}, {"B": "memory_operation", "D": "memory_operation"})
+        self.assertEqual([f["sink"] for f in flows], ["B"])
 
     def test_source_not_in_graph(self):
         g = _build_linear_graph()

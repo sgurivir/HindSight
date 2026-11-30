@@ -1,0 +1,25 @@
+CRITICAL: Your previous response did not contain a valid issues array.
+
+You MUST respond with ONLY a valid JSON ARRAY of issue objects. Each item must be a JSON OBJECT (dict), not a string. If no issues are found, return exactly `[]` — an empty array is a VALID answer.
+
+### Required schema (each item)
+```json
+{
+  "file_path": "string", "file_name": "string", "function_name": "string",
+  "line_number": "string", "severity": "string — high | medium | low",
+  "issue": "string", "description": "string", "suggestion": "string",
+  "category": "string", "issueType": "string"
+}
+```
+
+### CORRECT example (one issue)
+```json
+[{"file_path": "src/Cache.swift", "file_name": "Cache.swift", "function_name": "Cache.evict", "line_number": "82", "severity": "high", "issue": "Use-after-free on evicted entry", "description": "evict() returns the entry then deallocates it; the caller dereferences the returned pointer.", "suggestion": "Return a copy or extend the lifetime via a strong reference until the caller is done.", "category": "memory", "issueType": "memory"}]
+```
+
+### CORRECT example (no issues found)
+```json
+[]
+```
+
+Your response MUST start with `[` and end with `]`. Return JSON ONLY.

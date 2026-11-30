@@ -23,7 +23,9 @@ analyzers import them directly:
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Mapping
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Mapping, Optional
+
+import httpx
 
 from hindsight.core.constants import (
     DEFAULT_LLM_API_END_POINT,
@@ -47,20 +49,23 @@ async def open_security_llm(
     config: Mapping[str, Any],
     model_override: str = "",
     max_tokens_override: int = 0,
+    max_workers: Optional[int] = None,
 ) -> AsyncIterator[LLMRequestFn]:
     """Yield an async `(system_prompt, messages) -> str` callable backed
     by a single `AsyncLLMClient`. The client is closed when the context
-    exits.
+    exits. `max_workers` sizes the client's connection pool and should be
+    the caller's worker count (`--workers` for data-flow).
 
     Matches the legacy callable signature used by SinkAnalyzer,
     ExternalInputAnalyzer, and FlowVulnerabilityAnalyzer so the analyzer
     bodies don't need any other changes.
 
-    On any LLM error this returns an empty string — same as the legacy
-    `make_request` path, which swallowed errors as `return ""`. The
-    security analyzers treat empty strings as "no answer; skip this
-    function". A noisy upstream failure that breaks one batch must not
-    kill the whole pipeline.
+    On an `LLMError` or an `httpx.HTTPError` this returns an empty string —
+    same as the legacy `make_request` path, which swallowed errors as
+    `return ""`. The security analyzers treat empty strings as "no answer;
+    skip this function". A noisy upstream failure that breaks one batch
+    must not kill the whole pipeline. Any other exception is unexpected and
+    is re-raised after being logged with its traceback.
     """
     client_config = LLMClientConfig(
         api_url=str(config.get("api_end_point", DEFAULT_LLM_API_END_POINT)),
@@ -69,7 +74,7 @@ async def open_security_llm(
         api_key=api_key or "",
     )
 
-    async with AsyncLLMClient(client_config) as client:
+    async with AsyncLLMClient(client_config, max_workers=max_workers) as client:
 
         async def _request(system_prompt: str, messages: List[Dict[str, str]]) -> str:
             try:
@@ -82,9 +87,12 @@ async def open_security_llm(
             except LLMError as exc:
                 logger.warning(f"security LLM request failed: {exc}")
                 return ""
-            except Exception as exc:  # noqa: BLE001 — must not crash the analyzer
-                logger.warning(f"security LLM request raised unexpectedly: {exc}")
+            except httpx.HTTPError as exc:
+                logger.warning(f"security LLM request failed: {exc}")
                 return ""
+            except Exception:
+                logger.exception("security LLM request raised unexpectedly")
+                raise
             return response.text or ""
 
         yield _request

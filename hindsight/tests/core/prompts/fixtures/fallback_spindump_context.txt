@@ -1,0 +1,17 @@
+CRITICAL: Your previous response did not contain a valid spindump context bundle.
+
+You MUST respond with ONLY a valid JSON OBJECT containing a `call_path` key — the heaviest root→leaf branch of the thread's frame tree, as a list of symbol-name strings ordered top-most caller → leaf.
+
+### Required schema
+```json
+{
+  "call_path": ["string", "string", "string"],
+  "hot_branch_samples": 0,
+  "functions": { "SymbolName": { "file_path": "string", "source": "string" } },
+  "collection_notes": ["string"]
+}
+```
+
+Only `call_path` is required. If no frame in the thread maps to repo source, return the call path anyway and say so in `collection_notes` — an honest empty `functions` map is far better than invented file paths.
+
+Your response MUST start with `{` and end with `}`. Return JSON ONLY.

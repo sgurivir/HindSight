@@ -7,9 +7,10 @@ import sys
 import threading
 import traceback
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Iterator
 
 
 @dataclass
@@ -58,58 +59,64 @@ class AnalyticsMetrics:
         self._lock = threading.Lock()
         self.load_db()
 
+    @contextmanager
+    def _connect(self, row_factory: bool = False) -> Iterator[sqlite3.Connection]:
+        """Open a connection to `self.db_path` and close it on exit, success or error."""
+        conn = sqlite3.connect(self.db_path)
+        if row_factory:
+            conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+        finally:
+            conn.close()
+
     def load_db(self) -> None:
         """Create new DB automatically if none exists, with all three tables"""
-        with self._lock:
-            conn = sqlite3.connect(self.db_path)
-            try:
-                with conn:
-                    # Create sessions table
-                    conn.execute("""
-                        CREATE TABLE IF NOT EXISTS sessions (
-                            session_id TEXT PRIMARY KEY,
-                            user_name TEXT NOT NULL,
-                            repo TEXT NOT NULL,
-                            repo_dir TEXT NOT NULL,
-                            start_date TEXT NOT NULL,
-                            auth_token TEXT NOT NULL
-                        )
-                    """)
+        with self._lock, self._connect() as conn:
+            with conn:
+                # Create sessions table
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS sessions (
+                        session_id TEXT PRIMARY KEY,
+                        user_name TEXT NOT NULL,
+                        repo TEXT NOT NULL,
+                        repo_dir TEXT NOT NULL,
+                        start_date TEXT NOT NULL,
+                        auth_token TEXT NOT NULL
+                    )
+                """)
 
-                    # Create token_usage table
-                    conn.execute("""
-                        CREATE TABLE IF NOT EXISTS token_usage (
-                            id INTEGER PRIMARY KEY AUTOINCREMENT,
-                            session_id TEXT NOT NULL,
-                            timestamp_start TEXT NOT NULL,
-                            timestamp_end TEXT NOT NULL,
-                            tokens_used INTEGER NOT NULL,
-                            retry_errors INTEGER NOT NULL DEFAULT 0,
-                            cost_usd REAL NOT NULL DEFAULT 0.0,
-                            FOREIGN KEY (session_id) REFERENCES sessions (session_id)
-                        )
-                    """)
+                # Create token_usage table
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS token_usage (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        session_id TEXT NOT NULL,
+                        timestamp_start TEXT NOT NULL,
+                        timestamp_end TEXT NOT NULL,
+                        tokens_used INTEGER NOT NULL,
+                        retry_errors INTEGER NOT NULL DEFAULT 0,
+                        cost_usd REAL NOT NULL DEFAULT 0.0,
+                        FOREIGN KEY (session_id) REFERENCES sessions (session_id)
+                    )
+                """)
 
-                    # Create function_analysis table
-                    conn.execute("""
-                        CREATE TABLE IF NOT EXISTS function_analysis (
-                            id INTEGER PRIMARY KEY AUTOINCREMENT,
-                            session_id TEXT NOT NULL,
-                            timestamp_start TEXT NOT NULL,
-                            functions_analyzed INTEGER NOT NULL,
-                            result TEXT NOT NULL CHECK (result IN ('pass', 'fail')),
-                            FOREIGN KEY (session_id) REFERENCES sessions (session_id)
-                        )
-                    """)
+                # Create function_analysis table
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS function_analysis (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        session_id TEXT NOT NULL,
+                        timestamp_start TEXT NOT NULL,
+                        functions_analyzed INTEGER NOT NULL,
+                        result TEXT NOT NULL CHECK (result IN ('pass', 'fail')),
+                        FOREIGN KEY (session_id) REFERENCES sessions (session_id)
+                    )
+                """)
 
-                    # Create indexes for better performance
-                    conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_name)")
-                    conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_repo ON sessions(repo)")
-                    conn.execute("CREATE INDEX IF NOT EXISTS idx_token_usage_session ON token_usage(session_id)")
-                    conn.execute("CREATE INDEX IF NOT EXISTS idx_function_analysis_session ON function_analysis(session_id)")
-
-            finally:
-                conn.close()
+                # Create indexes for better performance
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_name)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_repo ON sessions(repo)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_token_usage_session ON token_usage(session_id)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_function_analysis_session ON function_analysis(session_id)")
 
     def create_session(self, user_name: str, repo: str, repo_dir: str, auth_token: str) -> str:
         """Create a new session and return the session_id"""
@@ -117,15 +124,12 @@ class AnalyticsMetrics:
             session_id = str(uuid.uuid4())
             start_date = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-            conn = sqlite3.connect(self.db_path)
-            try:
+            with self._connect() as conn:
                 with conn:
                     conn.execute("""
                         INSERT INTO sessions (session_id, user_name, repo, repo_dir, start_date, auth_token)
                         VALUES (?, ?, ?, ?, ?, ?)
                     """, (session_id, user_name, repo, repo_dir, start_date, auth_token))
-            finally:
-                conn.close()
 
             return session_id
 
@@ -145,15 +149,12 @@ class AnalyticsMetrics:
             else:
                 timestamp_end = timestamp
 
-            conn = sqlite3.connect(self.db_path)
-            try:
+            with self._connect() as conn:
                 with conn:
                     conn.execute("""
                         INSERT INTO token_usage (session_id, timestamp_start, timestamp_end, tokens_used, retry_errors, cost_usd)
                         VALUES (?, ?, ?, ?, ?, ?)
                     """, (session_id, timestamp, timestamp_end, token_count, retry_errors, cost_usd))
-            finally:
-                conn.close()
 
     def add_function_analysis(self, session_id: str, functions_analyzed: int,
                             result: str, timestamp: Optional[str] = None) -> None:
@@ -165,195 +166,177 @@ class AnalyticsMetrics:
             if result not in ['pass', 'fail']:
                 raise ValueError("Result must be either 'pass' or 'fail'")
 
-            conn = sqlite3.connect(self.db_path)
-            try:
+            with self._connect() as conn:
                 with conn:
                     conn.execute("""
                         INSERT INTO function_analysis (session_id, timestamp_start, functions_analyzed, result)
                         VALUES (?, ?, ?, ?)
                     """, (session_id, timestamp, functions_analyzed, result))
-            finally:
-                conn.close()
 
     def dump_all_sessions(self) -> List[Dict[str, Any]]:
         """Return list of all sessions and their attributes without printing individual sessions"""
-        with self._lock:
-            conn = sqlite3.connect(self.db_path)
-            conn.row_factory = sqlite3.Row
-            try:
-                cur = conn.cursor()
+        with self._lock, self._connect(row_factory=True) as conn:
+            cur = conn.cursor()
 
-                # Get all sessions with aggregated data
-                sessions = cur.execute("""
-                    SELECT
-                        s.session_id,
-                        s.user_name,
-                        s.repo,
-                        s.repo_dir,
-                        s.start_date,
-                        s.auth_token,
-                        COALESCE(SUM(tu.tokens_used), 0) as total_tokens,
-                        COALESCE(SUM(tu.cost_usd), 0.0) as total_cost,
-                        COALESCE(SUM(tu.retry_errors), 0) as total_retries,
-                        COALESCE(SUM(fa.functions_analyzed), 0) as total_functions,
-                        COUNT(CASE WHEN fa.result = 'pass' THEN 1 END) as functions_passed,
-                        COUNT(CASE WHEN fa.result = 'fail' THEN 1 END) as functions_failed
-                    FROM sessions s
-                    LEFT JOIN token_usage tu ON s.session_id = tu.session_id
-                    LEFT JOIN function_analysis fa ON s.session_id = fa.session_id
-                    GROUP BY s.session_id, s.user_name, s.repo, s.repo_dir, s.start_date, s.auth_token
-                    ORDER BY s.start_date DESC
-                """).fetchall()
+            # Get all sessions with aggregated data
+            sessions = cur.execute("""
+                SELECT
+                    s.session_id,
+                    s.user_name,
+                    s.repo,
+                    s.repo_dir,
+                    s.start_date,
+                    s.auth_token,
+                    COALESCE(SUM(tu.tokens_used), 0) as total_tokens,
+                    COALESCE(SUM(tu.cost_usd), 0.0) as total_cost,
+                    COALESCE(SUM(tu.retry_errors), 0) as total_retries,
+                    COALESCE(SUM(fa.functions_analyzed), 0) as total_functions,
+                    COUNT(CASE WHEN fa.result = 'pass' THEN 1 END) as functions_passed,
+                    COUNT(CASE WHEN fa.result = 'fail' THEN 1 END) as functions_failed
+                FROM sessions s
+                LEFT JOIN token_usage tu ON s.session_id = tu.session_id
+                LEFT JOIN function_analysis fa ON s.session_id = fa.session_id
+                GROUP BY s.session_id, s.user_name, s.repo, s.repo_dir, s.start_date, s.auth_token
+                ORDER BY s.start_date DESC
+            """).fetchall()
 
-                session_list = []
-                for session in sessions:
-                    session_data = {
-                        "session_id": session["session_id"],
-                        "user_name": session["user_name"],
-                        "repo": session["repo"],
-                        "repo_dir": session["repo_dir"],
-                        "start_date": session["start_date"],
-                        "auth_token": session["auth_token"][:10] + "..." if session["auth_token"] else "None",  # Truncate for security
-                        "total_tokens": session["total_tokens"],
-                        "total_cost_usd": round(session["total_cost"], 4),
-                        "total_retries": session["total_retries"],
-                        "total_functions": session["total_functions"],
-                        "functions_passed": session["functions_passed"],
-                        "functions_failed": session["functions_failed"]
-                    }
-                    session_list.append(session_data)
+            session_list = []
+            for session in sessions:
+                session_data = {
+                    "session_id": session["session_id"],
+                    "user_name": session["user_name"],
+                    "repo": session["repo"],
+                    "repo_dir": session["repo_dir"],
+                    "start_date": session["start_date"],
+                    "auth_token": session["auth_token"][:10] + "..." if session["auth_token"] else "None",  # Truncate for security
+                    "total_tokens": session["total_tokens"],
+                    "total_cost_usd": round(session["total_cost"], 4),
+                    "total_retries": session["total_retries"],
+                    "total_functions": session["total_functions"],
+                    "functions_passed": session["functions_passed"],
+                    "functions_failed": session["functions_failed"]
+                }
+                session_list.append(session_data)
 
-                return session_list
-            finally:
-                conn.close()
+            return session_list
 
     def dump_token_usage(self) -> Dict[str, Any]:
         """Print and return cumulative summary of token usage"""
-        with self._lock:
-            conn = sqlite3.connect(self.db_path)
-            conn.row_factory = sqlite3.Row
-            try:
-                cur = conn.cursor()
+        with self._lock, self._connect(row_factory=True) as conn:
+            cur = conn.cursor()
 
-                # Get overall token usage summary
-                summary = cur.execute("""
-                    SELECT
-                        COUNT(*) as total_usage_records,
-                        SUM(tokens_used) as total_tokens,
-                        SUM(cost_usd) as total_cost,
-                        SUM(retry_errors) as total_retries,
-                        AVG(tokens_used) as avg_tokens_per_record,
-                        AVG(cost_usd) as avg_cost_per_record
-                    FROM token_usage
-                """).fetchone()
+            # Get overall token usage summary
+            summary = cur.execute("""
+                SELECT
+                    COUNT(*) as total_usage_records,
+                    SUM(tokens_used) as total_tokens,
+                    SUM(cost_usd) as total_cost,
+                    SUM(retry_errors) as total_retries,
+                    AVG(tokens_used) as avg_tokens_per_record,
+                    AVG(cost_usd) as avg_cost_per_record
+                FROM token_usage
+            """).fetchone()
 
-                # Get usage by user
-                by_user = cur.execute("""
-                    SELECT
-                        s.user_name,
-                        COUNT(tu.id) as usage_records,
-                        SUM(tu.tokens_used) as total_tokens,
-                        SUM(tu.cost_usd) as total_cost,
-                        SUM(tu.retry_errors) as total_retries
-                    FROM sessions s
-                    LEFT JOIN token_usage tu ON s.session_id = tu.session_id
-                    WHERE tu.id IS NOT NULL
-                    GROUP BY s.user_name
-                    ORDER BY total_cost DESC
-                """).fetchall()
+            # Get usage by user
+            by_user = cur.execute("""
+                SELECT
+                    s.user_name,
+                    COUNT(tu.id) as usage_records,
+                    SUM(tu.tokens_used) as total_tokens,
+                    SUM(tu.cost_usd) as total_cost,
+                    SUM(tu.retry_errors) as total_retries
+                FROM sessions s
+                LEFT JOIN token_usage tu ON s.session_id = tu.session_id
+                WHERE tu.id IS NOT NULL
+                GROUP BY s.user_name
+                ORDER BY total_cost DESC
+            """).fetchall()
 
-                # Get usage by repo
-                by_repo = cur.execute("""
-                    SELECT
-                        s.repo,
-                        COUNT(tu.id) as usage_records,
-                        SUM(tu.tokens_used) as total_tokens,
-                        SUM(tu.cost_usd) as total_cost,
-                        SUM(tu.retry_errors) as total_retries
-                    FROM sessions s
-                    LEFT JOIN token_usage tu ON s.session_id = tu.session_id
-                    WHERE tu.id IS NOT NULL
-                    GROUP BY s.repo
-                    ORDER BY total_cost DESC
-                """).fetchall()
+            # Get usage by repo
+            by_repo = cur.execute("""
+                SELECT
+                    s.repo,
+                    COUNT(tu.id) as usage_records,
+                    SUM(tu.tokens_used) as total_tokens,
+                    SUM(tu.cost_usd) as total_cost,
+                    SUM(tu.retry_errors) as total_retries
+                FROM sessions s
+                LEFT JOIN token_usage tu ON s.session_id = tu.session_id
+                WHERE tu.id IS NOT NULL
+                GROUP BY s.repo
+                ORDER BY total_cost DESC
+            """).fetchall()
 
-                result = {
-                    "total_usage_records": summary["total_usage_records"] or 0,
-                    "total_tokens": summary["total_tokens"] or 0,
-                    "total_cost_usd": round(summary["total_cost"] or 0.0, 4),
-                    "total_retries": summary["total_retries"] or 0,
-                    "avg_tokens_per_record": round(summary["avg_tokens_per_record"] or 0.0, 2),
-                    "avg_cost_per_record": round(summary["avg_cost_per_record"] or 0.0, 4),
-                    "by_user": [
-                        {
-                            "user_name": row["user_name"],
-                            "usage_records": row["usage_records"],
-                            "total_tokens": row["total_tokens"],
-                            "total_cost_usd": round(row["total_cost"], 4),
-                            "total_retries": row["total_retries"]
-                        }
-                        for row in by_user
-                    ],
-                    "by_repo": [
-                        {
-                            "repo": row["repo"],
-                            "usage_records": row["usage_records"],
-                            "total_tokens": row["total_tokens"],
-                            "total_cost_usd": round(row["total_cost"], 4),
-                            "total_retries": row["total_retries"]
-                        }
-                        for row in by_repo
-                    ]
-                }
+            result = {
+                "total_usage_records": summary["total_usage_records"] or 0,
+                "total_tokens": summary["total_tokens"] or 0,
+                "total_cost_usd": round(summary["total_cost"] or 0.0, 4),
+                "total_retries": summary["total_retries"] or 0,
+                "avg_tokens_per_record": round(summary["avg_tokens_per_record"] or 0.0, 2),
+                "avg_cost_per_record": round(summary["avg_cost_per_record"] or 0.0, 4),
+                "by_user": [
+                    {
+                        "user_name": row["user_name"],
+                        "usage_records": row["usage_records"],
+                        "total_tokens": row["total_tokens"],
+                        "total_cost_usd": round(row["total_cost"], 4),
+                        "total_retries": row["total_retries"]
+                    }
+                    for row in by_user
+                ],
+                "by_repo": [
+                    {
+                        "repo": row["repo"],
+                        "usage_records": row["usage_records"],
+                        "total_tokens": row["total_tokens"],
+                        "total_cost_usd": round(row["total_cost"], 4),
+                        "total_retries": row["total_retries"]
+                    }
+                    for row in by_repo
+                ]
+            }
 
-                # Print summary
-                print("=== Token Usage Summary ===")
-                print(f"Total Usage Records: {result['total_usage_records']}")
-                print(f"Total Tokens: {result['total_tokens']:,}")
-                print(f"Total Cost: ${result['total_cost_usd']}")
-                print(f"Total Retries: {result['total_retries']}")
-                print(f"Avg Tokens/Record: {result['avg_tokens_per_record']}")
-                print(f"Avg Cost/Record: ${result['avg_cost_per_record']}")
+            # Print summary
+            print("=== Token Usage Summary ===")
+            print(f"Total Usage Records: {result['total_usage_records']}")
+            print(f"Total Tokens: {result['total_tokens']:,}")
+            print(f"Total Cost: ${result['total_cost_usd']}")
+            print(f"Total Retries: {result['total_retries']}")
+            print(f"Avg Tokens/Record: {result['avg_tokens_per_record']}")
+            print(f"Avg Cost/Record: ${result['avg_cost_per_record']}")
 
-                if result['by_user']:
-                    print("\n— By User —")
-                    for user in result['by_user']:
-                        print(f"  {user['user_name']}: {user['total_tokens']:,} tokens, ${user['total_cost_usd']}")
+            if result['by_user']:
+                print("\n— By User —")
+                for user in result['by_user']:
+                    print(f"  {user['user_name']}: {user['total_tokens']:,} tokens, ${user['total_cost_usd']}")
 
-                if result['by_repo']:
-                    print("\n— By Repository —")
-                    for repo in result['by_repo']:
-                        print(f"  {repo['repo']}: {repo['total_tokens']:,} tokens, ${repo['total_cost_usd']}")
+            if result['by_repo']:
+                print("\n— By Repository —")
+                for repo in result['by_repo']:
+                    print(f"  {repo['repo']}: {repo['total_tokens']:,} tokens, ${repo['total_cost_usd']}")
 
-                return result
-            finally:
-                conn.close()
+            return result
 
     def get_session_info(self, session_id: str) -> Optional[SessionInfo]:
         """Get session information by session_id"""
-        with self._lock:
-            conn = sqlite3.connect(self.db_path)
-            conn.row_factory = sqlite3.Row
-            try:
-                cur = conn.cursor()
-                row = cur.execute("""
-                    SELECT session_id, user_name, repo, repo_dir, start_date, auth_token
-                    FROM sessions
-                    WHERE session_id = ?
-                """, (session_id,)).fetchone()
+        with self._lock, self._connect(row_factory=True) as conn:
+            cur = conn.cursor()
+            row = cur.execute("""
+                SELECT session_id, user_name, repo, repo_dir, start_date, auth_token
+                FROM sessions
+                WHERE session_id = ?
+            """, (session_id,)).fetchone()
 
-                if row:
-                    return SessionInfo(
-                        session_id=row["session_id"],
-                        user_name=row["user_name"],
-                        repo=row["repo"],
-                        repo_dir=row["repo_dir"],
-                        start_date=row["start_date"],
-                        auth_token=row["auth_token"]
-                    )
-                return None
-            finally:
-                conn.close()
+            if row:
+                return SessionInfo(
+                    session_id=row["session_id"],
+                    user_name=row["user_name"],
+                    repo=row["repo"],
+                    repo_dir=row["repo_dir"],
+                    start_date=row["start_date"],
+                    auth_token=row["auth_token"]
+                )
+            return None
 
 
 def print_analytics_summary(db_path: str) -> None:

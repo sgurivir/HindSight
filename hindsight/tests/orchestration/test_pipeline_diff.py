@@ -274,6 +274,62 @@ async def test_cache_hit_skips_llm(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_malformed_stage_da_output_is_retried_not_dropped(session_pub_sink):
+    """A Stage Da response with the wrong shape is retried by `IterativeRunner`
+    itself (Phase 3.2's `ContextBundle` output model) — the pipeline never
+    sees a `None` bundle just because the first attempt was malformed.
+    """
+    session, pub, sink = session_pub_sink
+    fake = FakeLLM(
+        context_responses=[
+            json.dumps({"unexpected_shape": True, "note": "nothing usable here"}),
+            _stage_da_bundle("foo"),
+        ],
+        analysis_responses=['[{"issue": "issue alpha", "severity": "high", "category": "memory"}]'],
+    )
+    session.llm = fake
+
+    pipeline = DiffPipeline(session, sink)
+    async with session:
+        summary = await pipeline.analyze_diff_per_function([_make_function_work("foo", checksum="cs-foo")])
+
+    assert summary.error is None
+    assert summary.successful == 1
+    assert summary.failed == 0
+    assert len(pub.added) == 1
+    assert pub.added[0]["results"][0]["issue"] == "issue alpha"
+    # Both Stage Da attempts were sent — the retry happened inside the runner.
+    context_sends = [s for s in fake.sends if "## Function Being Analyzed" in str(s["messages"])]
+    assert len(context_sends) == 2
+
+
+@pytest.mark.asyncio
+async def test_malformed_stage_db_output_is_retried_not_dropped(session_pub_sink):
+    """Same guarantee for Stage Db (`IssueList` output model): a non-array
+    first response is retried, not coerced into an empty result."""
+    session, pub, sink = session_pub_sink
+    fake = FakeLLM(
+        context_responses=[_stage_da_bundle("foo")],
+        analysis_responses=[
+            "This isn't a JSON array at all.",
+            '[{"issue": "issue alpha", "severity": "high", "category": "memory"}]',
+        ],
+    )
+    session.llm = fake
+
+    pipeline = DiffPipeline(session, sink)
+    async with session:
+        summary = await pipeline.analyze_diff_per_function([_make_function_work("foo", checksum="cs-foo")])
+
+    assert summary.error is None
+    assert summary.successful == 1
+    assert len(pub.added) == 1
+    assert pub.added[0]["results"][0]["issue"] == "issue alpha"
+    analysis_sends = [s for s in fake.sends if "## Diff Code for Analysis" in str(s["messages"])]
+    assert len(analysis_sends) == 2
+
+
+@pytest.mark.asyncio
 async def test_per_function_failure_isolated(session_pub_sink):
     session, pub, sink = session_pub_sink
     # One Stage Da response is garbage, the other is valid. With concurrent

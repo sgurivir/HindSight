@@ -1,0 +1,22 @@
+{
+  "extracted": {
+    "schema_version": "1.0",
+    "changed_functions": [
+      {
+        "function_name": "parseConfig",
+        "file_path": "src/Config.swift",
+        "start_line": 10,
+        "end_line": 20,
+        "source": "func parseConfig() {}",
+        "changed_lines": [{"line": 12, "marker": "+", "code": "let x = 1"}],
+        "is_modified": true
+      }
+    ],
+    "diff_context": {
+      "total_lines_added": 1,
+      "total_lines_removed": 0,
+      "files_changed_in_diff": ["src/Config.swift"]
+    }
+  },
+  "valid": true
+}

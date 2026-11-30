@@ -18,7 +18,7 @@ from hindsight.orchestration import (
     get_function_line_count,
     select_functions,
 )
-from hindsight.orchestration.worker import summarize
+from hindsight.llm.worker import summarize
 
 
 # ----------------------------------------------------------------------
@@ -39,18 +39,21 @@ async def test_bounded_gather_returns_results_in_input_order():
 
 
 @pytest.mark.asyncio
-async def test_bounded_gather_isolates_one_failure():
+async def test_bounded_gather_isolates_one_failure(caplog):
     async def fn(i: int) -> int:
         if i == 2:
             raise RuntimeError("boom")
         return i
 
-    outcomes = await bounded_gather([0, 1, 2, 3], fn, max_concurrency=2)
+    with caplog.at_level("ERROR"):
+        outcomes = await bounded_gather([0, 1, 2, 3], fn, max_concurrency=2)
     assert [o.ok for o in outcomes] == [True, True, False, True]
     assert outcomes[2].error is not None
     assert "RuntimeError: boom" in outcomes[2].error
     ok, failed = summarize(outcomes)
     assert (ok, failed) == (3, 1)
+    # Phase 8.7: the final-stop handler keeps the traceback (logger.exception).
+    assert any(r.exc_info is not None for r in caplog.records)
 
 
 @pytest.mark.asyncio

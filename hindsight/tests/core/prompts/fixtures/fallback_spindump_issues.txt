@@ -1,0 +1,28 @@
+CRITICAL: Your previous response did not contain a valid spindump issues array.
+
+You MUST respond with ONLY a valid JSON ARRAY of issue objects (dicts).
+
+**Returning `[]` is the CORRECT answer for an idle or blameless thread.** Most threads in a spindump are parked waiting for their next event; do not invent a finding to avoid an empty array.
+
+### Required schema (each item)
+```json
+{
+  "functionName": "string — the symbol the finding is about",
+  "file": "string — filename", "file_path": "string", "line": "string",
+  "severity": "string — critical | high | medium | low",
+  "analysisType": "string — thread_optimization | function_optimization",
+  "issue": "string", "description": "string", "suggestion": "string",
+  "evidence": "string — frames and sample counts the finding rests on",
+  "category": "string — performance | memoryManagement | concurrency | resourceManagement",
+  "issueType": "string — e.g. main-thread-blocking | sync-ipc | polling | priority-inversion"
+}
+```
+
+`category` MUST be one of the four values above — findings with any other category are discarded downstream.
+
+### CORRECT example (no issues found)
+```json
+[]
+```
+
+Your response MUST start with `[` and end with `]`. Return JSON ONLY.

@@ -60,8 +60,8 @@ class TestReadPackageFile:
 
     def test_read_existing_package_file(self):
         """Test reading an existing package file."""
-        # systemPrompt.md should exist in the package
-        content = _read_package_file("systemPrompt.md")
+        # analysisProcess.md should exist in the package
+        content = _read_package_file("analysisProcess.md")
         assert content is not None
         assert isinstance(content, str)
         assert len(content) > 0
@@ -107,66 +107,6 @@ class TestLoadProjectSummary:
         assert result is None
 
 
-class TestExtractFilePathFromJson:
-    """Tests for _extract_file_path_from_json method."""
-
-    def test_extract_file_path_direct_key(self):
-        """Test extracting file path from direct 'file' key."""
-        json_content = json.dumps({"file": "src/main.c", "function": "main"})
-        result = PromptBuilder._extract_file_path_from_json(json_content)
-        assert result == "src/main.c"
-
-    def test_extract_file_path_from_filepath_key(self):
-        """Test extracting file path from 'filePath' key."""
-        json_content = json.dumps({"filePath": "src/utils.py", "function": "helper"})
-        result = PromptBuilder._extract_file_path_from_json(json_content)
-        assert result == "src/utils.py"
-
-    def test_extract_file_path_from_context(self):
-        """Test extracting file path from nested 'context' object."""
-        json_content = json.dumps({
-            "function": "process",
-            "context": {"file": "src/processor.c", "start": 10, "end": 50}
-        })
-        result = PromptBuilder._extract_file_path_from_json(json_content)
-        assert result == "src/processor.c"
-
-    def test_extract_file_path_from_function_context(self):
-        """Test extracting file path from 'function_context' object."""
-        json_content = json.dumps({
-            "function": "validate",
-            "function_context": {"file": "src/validator.py", "start": 1, "end": 20}
-        })
-        result = PromptBuilder._extract_file_path_from_json(json_content)
-        assert result == "src/validator.py"
-
-    def test_extract_file_path_from_file_context(self):
-        """Test extracting file path from 'fileContext' object."""
-        json_content = json.dumps({
-            "function": "render",
-            "fileContext": {"file": "src/renderer.js", "start": 5, "end": 100}
-        })
-        result = PromptBuilder._extract_file_path_from_json(json_content)
-        assert result == "src/renderer.js"
-
-    def test_extract_file_path_invalid_json(self):
-        """Test extracting file path from invalid JSON returns None."""
-        result = PromptBuilder._extract_file_path_from_json("not valid json")
-        assert result is None
-
-    def test_extract_file_path_empty_json(self):
-        """Test extracting file path from empty JSON object returns None."""
-        json_content = json.dumps({})
-        result = PromptBuilder._extract_file_path_from_json(json_content)
-        assert result is None
-
-    def test_extract_file_path_null_value(self):
-        """Test extracting file path when value is null returns None."""
-        json_content = json.dumps({"file": None})
-        result = PromptBuilder._extract_file_path_from_json(json_content)
-        assert result is None
-
-
 class TestExtractInvokingFilePaths:
     """Tests for _extract_invoking_file_paths method."""
 
@@ -201,55 +141,6 @@ class TestExtractInvokingFilePaths:
         json_content = json.dumps({})
         result = PromptBuilder._extract_invoking_file_paths(json_content)
         assert result == []
-
-
-class TestBuildSummaryContext:
-    """Tests for _build_summary_context method."""
-
-    def test_build_summary_context_empty(self):
-        """Test building summary context with no inputs returns empty string."""
-        result = PromptBuilder._build_summary_context()
-        assert result == ""
-
-    def test_build_summary_context_with_file_summary(self):
-        """Test building summary context with file summary."""
-        result = PromptBuilder._build_summary_context(file_summary="This is a file summary")
-        assert "## CONTEXTUAL SUMMARIES" in result
-        assert "### File Summary" in result
-        assert "This is a file summary" in result
-
-    def test_build_summary_context_with_dir_summary(self):
-        """Test building summary context with directory summary."""
-        result = PromptBuilder._build_summary_context(dir_summary="This is a directory summary")
-        assert "## CONTEXTUAL SUMMARIES" in result
-        assert "### Primary Directory Summary" in result
-        assert "This is a directory summary" in result
-
-    def test_build_summary_context_with_invoking_dir_summaries(self):
-        """Test building summary context with invoking directory summaries."""
-        invoking_summaries = {
-            "utils": "Utility functions",
-            "helpers": "Helper functions"
-        }
-        result = PromptBuilder._build_summary_context(invoking_dir_summaries=invoking_summaries)
-        assert "## CONTEXTUAL SUMMARIES" in result
-        assert "### Related Directory Summaries" in result
-        assert "#### Directory: utils" in result
-        assert "Utility functions" in result
-        assert "#### Directory: helpers" in result
-        assert "Helper functions" in result
-
-    def test_build_summary_context_all_inputs(self):
-        """Test building summary context with all inputs."""
-        result = PromptBuilder._build_summary_context(
-            file_summary="File summary",
-            dir_summary="Dir summary",
-            invoking_dir_summaries={"other": "Other summary"}
-        )
-        assert "### File Summary" in result
-        assert "### Primary Directory Summary" in result
-        assert "### Related Directory Summaries" in result
-        assert "Use this contextual information" in result
 
 
 class TestDetermineAnalysisType:
@@ -452,59 +343,12 @@ class TestFindDataTypeContextInLookup:
         assert result is None
 
 
-class TestBuildSystemPrompt:
-    """Tests for build_system_prompt method."""
-
-    def test_build_system_prompt_basic(self):
-        """Test building basic system prompt."""
-        config = {
-            "project_name": "TestProject",
-            "description": "A test project"
-        }
-        result = PromptBuilder.build_system_prompt(config)
-        assert "## Project Context" in result
-        assert "TestProject" in result
-        assert "A test project" in result
-
-    def test_build_system_prompt_with_user_prompts(self):
-        """Test building system prompt with user-provided prompts."""
-        config = {
-            "project_name": "TestProject",
-            "description": "A test project"
-        }
-        user_prompts = ["Focus on security issues", "Check for memory leaks"]
-        result = PromptBuilder.build_system_prompt(config, user_prompts)
-        assert "## Additional User Instructions" in result
-        assert "Focus on security issues" in result
-        assert "Check for memory leaks" in result
-
-    def test_build_system_prompt_empty_user_prompts(self):
-        """Test building system prompt with empty user prompts."""
-        config = {
-            "project_name": "TestProject",
-            "description": "A test project"
-        }
-        user_prompts = ["", "  "]
-        result = PromptBuilder.build_system_prompt(config, user_prompts)
-        assert "## Additional User Instructions" not in result
-
-
 class TestBuildOutputRequirements:
     """Tests for build_output_requirements method."""
 
     def test_build_output_requirements(self):
         """Test building output requirements."""
         result = PromptBuilder.build_output_requirements()
-        assert isinstance(result, str)
-        assert len(result) > 0
-
-
-class TestBuildJsonOutputGuidance:
-    """Tests for build_json_output_guidance method."""
-
-    def test_build_json_output_guidance(self):
-        """Test building JSON output guidance."""
-        result = PromptBuilder.build_json_output_guidance()
         assert isinstance(result, str)
         assert len(result) > 0
 
@@ -604,113 +448,6 @@ class TestConvertJsonToCommentFormat:
         })
         result = PromptBuilder._convert_json_to_comment_format(json_content)
         assert "// LARGE FUNCTION - Use tools to read the actual code" in result
-
-
-class TestApplyCodeContextPruning:
-    """Tests for _apply_code_context_pruning method."""
-
-    def test_apply_code_context_pruning_json_with_code(self):
-        """Test applying code context pruning to JSON with code field."""
-        json_content = json.dumps({
-            "code": "// This is a comment\nint main() { return 0; }"
-        })
-        result = PromptBuilder._apply_code_context_pruning(json_content)
-        # The result should be valid JSON
-        data = json.loads(result)
-        assert "code" in data
-
-    def test_apply_code_context_pruning_plain_code(self):
-        """Test applying code context pruning to plain code."""
-        code = "// Comment\n#include <stdio.h>\nint main() { return 0; }"
-        result = PromptBuilder._apply_code_context_pruning(code)
-        assert isinstance(result, str)
-
-    def test_apply_code_context_pruning_non_code(self):
-        """Test applying code context pruning to non-code text."""
-        text = "This is just plain text without any code indicators"
-        result = PromptBuilder._apply_code_context_pruning(text)
-        assert result == text
-
-
-class TestBuildUserPrompt:
-    """Tests for build_user_prompt method."""
-
-    @patch('hindsight.core.prompts.prompt_builder._read_package_file')
-    def test_build_user_prompt_specific_function(self, mock_read):
-        """Test building user prompt for specific function analysis."""
-        mock_read.return_value = "Analyze the following code:\n{json_content}"
-        
-        json_content = json.dumps({
-            "function": "main",
-            "file": "src/main.c",
-            "code": "int main() { return 0; }"
-        })
-        
-        result = PromptBuilder.build_user_prompt(json_content, analysis_type="specific_function")
-        assert isinstance(result, str)
-        assert len(result) > 0
-
-    @patch('hindsight.core.prompts.prompt_builder._read_package_file')
-    def test_build_user_prompt_entire_file(self, mock_read):
-        """Test building user prompt for entire file analysis."""
-        mock_read.return_value = "Analyze the entire file:\n{json_content}"
-        
-        json_content = json.dumps({
-            "fileContext": {"file": "src/main.c", "content": "int main() { return 0; }"}
-        })
-        
-        result = PromptBuilder.build_user_prompt(json_content, analysis_type="entire_file")
-        assert isinstance(result, str)
-        assert len(result) > 0
-
-
-class TestBuildCompletePrompt:
-    """Tests for build_complete_prompt method."""
-
-    def test_build_complete_prompt(self):
-        """Test building complete prompt returns tuple of system and user prompts."""
-        config = {
-            "project_name": "TestProject",
-            "description": "A test project"
-        }
-        json_content = json.dumps({
-            "function": "main",
-            "file": "src/main.c",
-            "code": "int main() { return 0; }"
-        })
-        
-        system_prompt, user_prompt = PromptBuilder.build_complete_prompt(
-            json_content,
-            analysis_type="specific_function",
-            config=config
-        )
-        
-        assert isinstance(system_prompt, str)
-        assert isinstance(user_prompt, str)
-        assert "TestProject" in system_prompt
-        assert len(user_prompt) > 0
-
-    def test_build_complete_prompt_with_user_prompts(self):
-        """Test building complete prompt with user-provided prompts."""
-        config = {
-            "project_name": "TestProject",
-            "description": "A test project"
-        }
-        json_content = json.dumps({
-            "function": "main",
-            "file": "src/main.c",
-            "code": "int main() { return 0; }"
-        })
-        user_prompts = ["Focus on security"]
-        
-        system_prompt, user_prompt = PromptBuilder.build_complete_prompt(
-            json_content,
-            analysis_type="specific_function",
-            config=config,
-            user_provided_prompts=user_prompts
-        )
-        
-        assert "Focus on security" in system_prompt
 
 
 class TestLookupFunctionBody:

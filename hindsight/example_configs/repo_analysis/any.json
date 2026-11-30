@@ -3,7 +3,7 @@
     "description": "xyz",
     
     "api_end_point": "https://floodgate.g.apple.com/api/openai/v1/chat/completions",
-    "model": "anthropic.claude-opus-4-7",
+    "model": "anthropic.claude-sonnet-5-5",
     "llm_provider_type": "aws_bedrock",
     "credentials": "",
 

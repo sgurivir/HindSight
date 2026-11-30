@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Set, Any, Optional, Tuple
 
-from tree_sitter_languages import get_language, get_parser
+from .tree_sitter_grammars import get_language, get_parser
 from tree_sitter import Node
 
 from ...utils.log_util import setup_default_logging
@@ -33,6 +33,8 @@ class JavaScriptTypeScriptASTUtil:
         """Initialize parsers for JavaScript and TypeScript."""
         self.js_parser = get_parser("javascript")
         self.ts_parser = get_parser("typescript")
+        # JSX in .tsx is a separate grammar; the plain TypeScript one rejects it.
+        self.tsx_parser = get_parser("tsx")
 
     @staticmethod
     def find_source_files(repo_root: Path, ignored_dirs: Set[str]) -> List[Path]:
@@ -43,9 +45,11 @@ class JavaScriptTypeScriptASTUtil:
     def _get_parser_for_file(self, file_path: Path):
         """Get appropriate parser based on file extension."""
         suffix = file_path.suffix.lower()
-        if suffix in ['.ts', '.tsx']:
+        if suffix == '.tsx':
+            return self.tsx_parser
+        elif suffix == '.ts':
             return self.ts_parser
-        else:  # .js, .jsx
+        else:  # .js, .jsx — the JavaScript grammar already handles JSX
             return self.js_parser
 
     def _parse_file(self, file_path: Path) -> Optional[Node]:

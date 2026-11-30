@@ -1,0 +1,5 @@
+This issue is about a renamed local variable with no behavior change.
+
+```json
+{"result": false}
+```

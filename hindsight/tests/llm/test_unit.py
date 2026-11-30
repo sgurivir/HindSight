@@ -7,7 +7,6 @@ limiter, and every StageSpec factory's extract/validate/fallback behavior.
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 
 import pytest
@@ -142,16 +141,15 @@ def test_stage_4a_extract_primary_function():
         'prelude {"primary_function": {"name": "f"}, "callees": []} trailing'
     )
     assert extracted is not None
-    parsed = json.loads(extracted)
-    assert parsed["primary_function"]["name"] == "f"
-    assert stage.validate_json(parsed) is True
+    assert extracted["primary_function"]["name"] == "f"
+    assert stage.validate_json(extracted) is True
 
 
 def test_stage_4a_unwraps_array_wrapped_bundle():
     stage = stage_4a_context_collection("SYS")
     extracted = stage.extract_json('[{"primary_function": {"name": "f"}}]')
     assert extracted is not None
-    assert "primary_function" in json.loads(extracted)
+    assert "primary_function" in extracted
 
 
 def test_stage_4a_returns_none_when_missing_key():
@@ -161,20 +159,20 @@ def test_stage_4a_returns_none_when_missing_key():
 
 def test_stage_4b_handles_empty_array():
     stage = stage_4b_analysis("SYS")
-    assert stage.extract_json("nothing []") == "[]"
+    assert stage.extract_json("nothing []") == []
     assert stage.validate_json([]) is True
 
 
 def test_stage_4b_extracts_dict_items_from_mixed_array():
     stage = stage_4b_analysis("SYS")
     extracted = stage.extract_json('["note1", {"issue": "x"}, "note2"]')
-    assert json.loads(extracted) == [{"issue": "x"}]
+    assert extracted == [{"issue": "x"}]
 
 
 def test_stage_4b_fallback_to_results_key():
     stage = stage_4b_analysis("SYS")
     extracted = stage.extract_json('{"results": [{"issue": "z"}]}')
-    assert json.loads(extracted) == [{"issue": "z"}]
+    assert extracted == [{"issue": "z"}]
 
 
 def test_stage_da_accepts_either_key():
@@ -194,16 +192,16 @@ def test_stage_db_validates_issue_array():
 
 def test_stage_response_challenger_normalizes_aliases():
     stage = stage_response_challenger("SYS")
-    assert json.loads(stage.extract_json('{"is_trivial": true}'))["result"] is True
-    assert json.loads(stage.extract_json('{"should_filter": false}'))["result"] is False
-    assert json.loads(stage.extract_json('{"result": true, "reason": "ok"}'))["result"] is True
+    assert stage.extract_json('{"is_trivial": true}')["result"] is True
+    assert stage.extract_json('{"should_filter": false}')["result"] is False
+    assert stage.extract_json('{"result": true, "reason": "ok"}')["result"] is True
 
 
 def test_stage_trivial_filter_normalizes_aliases():
     stage = stage_trivial_filter("SYS")
-    assert json.loads(stage.extract_json('{"trivial": true}'))["result"] is True
-    assert json.loads(stage.extract_json('{"is_trivial": false}'))["result"] is False
-    assert json.loads(stage.extract_json('{"result": true}'))["result"] is True
+    assert stage.extract_json('{"trivial": true}')["result"] is True
+    assert stage.extract_json('{"is_trivial": false}')["result"] is False
+    assert stage.extract_json('{"result": true}')["result"] is True
 
 
 def test_stage_perf_context_accepts_either_key():

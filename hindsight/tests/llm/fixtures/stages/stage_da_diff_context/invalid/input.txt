@@ -1,0 +1,3 @@
+I could not build a diff context bundle. Here is what I know instead:
+
+{"unexpected_shape": true, "note": "no changed_functions or primary_function could be determined"}

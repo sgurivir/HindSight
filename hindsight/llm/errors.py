@@ -3,12 +3,20 @@
 Replaces the dict-shaped `{"error": "...", "status_code": ...}` returns from the
 old `AWSBedrockProvider.make_request`. Callers either get a successful
 `LLMResponse` or one of these exceptions — never a sentinel dict.
+
+`LLMError` subclasses `HindsightError` (`hindsight.core.exceptions`) so
+callers that only care about "something in Hindsight failed" can catch
+`HindsightError` uniformly; callers that need LLM-specific handling
+(retry budget exhausted vs. a fatal config/prompt error) catch the
+subclasses defined here.
 """
 
 from __future__ import annotations
 
+from ..core.exceptions import HindsightError
 
-class LLMError(Exception):
+
+class LLMError(HindsightError):
     """Base for all LLM-stack errors."""
 
 

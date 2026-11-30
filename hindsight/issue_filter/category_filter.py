@@ -83,7 +83,7 @@ class CategoryBasedFilter:
                 os.makedirs(self.dropped_issues_dir, exist_ok=True)
                 self.logger.info(f"Level 1 dropped issues directory: {self.dropped_issues_dir}")
             except Exception as e:
-                self.logger.error(f"Failed to create Level 1 dropped issues directory: {e}")
+                self.logger.error(f"Failed to create Level 1 dropped issues directory: {e}", exc_info=True)
                 self.dropped_issues_dir = None
         else:
             # Auto-create directory using output provider
@@ -94,7 +94,7 @@ class CategoryBasedFilter:
                 os.makedirs(self.dropped_issues_dir, exist_ok=True)
                 self.logger.info(f"Level 1 dropped issues directory created: {self.dropped_issues_dir}")
             except Exception as e:
-                self.logger.debug(f"Could not auto-create Level 1 dropped issues directory: {e}")
+                self.logger.debug(f"Could not auto-create Level 1 dropped issues directory: {e}", exc_info=True)
                 self.dropped_issues_dir = None
     
     def _save_dropped_issue(self, issue: Dict[str, Any], reason: str) -> None:
@@ -135,7 +135,7 @@ class CategoryBasedFilter:
             self.logger.debug(f"Level 1 dropped issue saved to: {filepath}")
             
         except Exception as e:
-            self.logger.error(f"Failed to save Level 1 dropped issue: {e}")
+            self.logger.error(f"Failed to save Level 1 dropped issue: {e}", exc_info=True)
     
     def filter_issues(self, issues: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """

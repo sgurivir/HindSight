@@ -556,5 +556,184 @@ class TestLLMResponseChallengerEdgeCases:
         
         # Should not raise
         challenged = challenger.challenge_issues(issues)
-        
+
         assert isinstance(challenged, list)
+
+
+class _FakeFileContentProvider:
+    """Minimal stand-in so `_llm_challenge_issues` builds a tool registry."""
+
+    def __init__(self, repo_path: str):
+        self.repo_path = repo_path
+
+    def get_file_content(self, file_path):
+        return None
+
+
+class _ScriptedLLMClient:
+    """Fake `AsyncLLMClient` for `SyncStageRunner` — returns canned text in
+    order and records every `send()` call, mirroring `test_sync_bridge.py`'s
+    `_ScriptedClient`."""
+
+    def __init__(self, responses, config=None):
+        from hindsight.llm.bedrock import LLMClientConfig
+
+        self.config = config or LLMClientConfig(api_url="http://fake", model="m", max_tokens=1000)
+        self._responses = list(responses)
+        self.sends = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_a, **_k):
+        pass
+
+    async def send(self, system_prompt, messages, *, enable_system_cache=True, cache_ttl="1h"):
+        from hindsight.llm.client import LLMResponse
+
+        self.sends.append({"system": system_prompt, "messages": messages})
+        text = self._responses.pop(0) if self._responses else '{"result": false}'
+        return LLMResponse(
+            text=text,
+            input_tokens=10,
+            output_tokens=5,
+            raw={"choices": [{"message": {"content": text}}], "usage": {}},
+        )
+
+
+class TestLLMResponseChallengerKnowledgeStore:
+    """Phase 1.3 of docs/ANALYZER_LLM_INFRA_REMEDIATION_PLAN.md: the session
+    `KnowledgeStore` is passed into `build_default_registry`; without one, the
+    two knowledge tools are dropped instead of being offered as stubs that
+    always answer "unavailable"."""
+
+    def test_with_store_lookup_knowledge_hits_real_data(self, temp_dir, monkeypatch):
+        from hindsight.core.knowledge import KnowledgeStore
+        import hindsight.llm.sync_bridge as sb
+
+        store = KnowledgeStore(db_path=os.path.join(temp_dir, "k.db"), repo_name="demo")
+        store.record_learning(
+            subject="code",
+            kind="summary",
+            entity_key="src/foo.swift::myFunc",
+            summary="parses JSON input safely",
+            confidence=0.9,
+            file_path="src/foo.swift",
+            function_name="myFunc",
+        )
+        try:
+            scripted = _ScriptedLLMClient([
+                '{"tool": "lookup_knowledge", "query": "myFunc"}',
+                '{"result": false, "reason": "confirmed real bug"}',
+            ])
+            monkeypatch.setattr(sb, "AsyncLLMClient", lambda _cfg, **_kwargs: scripted)
+
+            challenger = LLMResponseChallenger(
+                api_key="real-key",
+                config={'project_name': 'test'},
+                dropped_issues_dir=temp_dir,
+                file_content_provider=_FakeFileContentProvider(temp_dir),
+                repo_path=temp_dir,
+                knowledge_store=store,
+            )
+            issues = [{
+                'issue': 'Null pointer dereference',
+                'category': 'logicBug',
+                'severity': 'high',
+                'file_path': 'src/foo.swift',
+                'line_number': 10,
+            }]
+            challenged = challenger._llm_challenge_issues(issues)
+
+            assert len(challenged) == 1
+            # The second turn's messages must carry the real lookup result,
+            # not a "store not configured" stub.
+            second_turn_messages = scripted.sends[1]["messages"]
+            joined = json.dumps(second_turn_messages)
+            assert "parses JSON input safely" in joined
+            assert "unavailable" not in joined.lower()
+        finally:
+            store.close()
+
+    def test_without_store_knowledge_tools_absent_from_supported_tools_and_prompt(
+        self, temp_dir, monkeypatch
+    ):
+        import hindsight.llm.sync_bridge as sb
+
+        scripted = _ScriptedLLMClient(['{"result": false, "reason": "kept"}'])
+        monkeypatch.setattr(sb, "AsyncLLMClient", lambda _cfg, **_kwargs: scripted)
+
+        challenger = LLMResponseChallenger(
+            api_key="real-key",
+            config={'project_name': 'test'},
+            dropped_issues_dir=temp_dir,
+            file_content_provider=_FakeFileContentProvider(temp_dir),
+            repo_path=temp_dir,
+            knowledge_store=None,
+        )
+        issues = [{
+            'issue': 'Null pointer dereference',
+            'category': 'logicBug',
+            'severity': 'high',
+            'file_path': 'src/foo.swift',
+            'line_number': 10,
+        }]
+        challenged = challenger._llm_challenge_issues(issues)
+
+        assert len(challenged) == 1
+        first_turn_messages = scripted.sends[0]["messages"]
+        joined = json.dumps(first_turn_messages)
+        assert "lookup_knowledge" not in joined
+        assert "store_knowledge" not in joined
+        # Non-knowledge tools are still advertised.
+        assert "readFile" in joined
+
+
+class TestLLMResponseChallengerAsync:
+    """`afilter_issues` — Phase 2.1 async path, driven on an injected client
+    instead of a private one spun up via `SyncStageRunner`."""
+
+    @pytest.mark.asyncio
+    async def test_afilter_issues_matches_sync_wrapper_on_fixed_responses(self, temp_dir):
+        issues = [
+            {'issue': 'Null pointer dereference', 'category': 'logicBug', 'severity': 'high',
+             'file_path': 'src/foo.swift', 'line_number': 10},
+            {'issue': 'Unused variable', 'category': 'style', 'severity': 'low',
+             'file_path': 'src/bar.swift', 'line_number': 3},
+        ]
+        responses = ['{"result": false, "reason": "real bug"}', '{"result": true, "reason": "not worth it"}']
+
+        challenger = LLMResponseChallenger(api_key="real-key", config={}, dropped_issues_dir=temp_dir)
+        fake = _ScriptedLLMClient(list(responses))
+        async_kept = await challenger.afilter_issues(list(issues), llm=fake)
+
+        assert [i['issue'] for i in async_kept] == ['Null pointer dereference']
+        assert fake.sends and len(fake.sends) == 2
+
+    @pytest.mark.asyncio
+    async def test_afilter_issues_no_verdict_keeps_issue(self, temp_dir):
+        issues = [{'issue': 'x', 'category': 'logicBug', 'severity': 'high',
+                   'file_path': 'a.swift', 'line_number': 1}]
+        challenger = LLMResponseChallenger(api_key="real-key", config={}, dropped_issues_dir=temp_dir)
+        fake = _ScriptedLLMClient(["not valid json"])
+
+        kept = await challenger.afilter_issues(issues, llm=fake)
+
+        assert [i['issue'] for i in kept] == ['x']
+
+    @pytest.mark.asyncio
+    async def test_afilter_issues_empty_list(self, temp_dir):
+        challenger = LLMResponseChallenger(api_key="real-key", config={}, dropped_issues_dir=temp_dir)
+        fake = _ScriptedLLMClient([])
+
+        assert await challenger.afilter_issues([], llm=fake) == []
+        assert fake.sends == []
+
+    @pytest.mark.asyncio
+    async def test_afilter_issues_not_available_returns_all(self, temp_dir):
+        challenger = LLMResponseChallenger(api_key="", config={}, dropped_issues_dir=temp_dir)
+        fake = _ScriptedLLMClient([])
+        issues = [{'issue': 'x', 'category': 'logicBug', 'severity': 'high'}]
+
+        assert await challenger.afilter_issues(issues, llm=fake) == issues
+        assert fake.sends == []

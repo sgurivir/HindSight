@@ -1,0 +1,9 @@
+CRITICAL: Your previous response did not contain a valid summary.
+
+You MUST respond with ONLY a JSON OBJECT containing a `summary` key whose value is a 2-3 line string describing what the file does.
+
+```json
+{ "summary": "string — 2-3 line description" }
+```
+
+Your response MUST start with `{` and end with `}`. Return JSON ONLY — no markdown fences, no prose, no tool calls.

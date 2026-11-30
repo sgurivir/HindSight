@@ -1,0 +1,5 @@
+Here is the diff context bundle, using the legacy `primary_function` shape:
+
+```json
+{"schema_version": "1.0", "primary_function": {"function_name": "evict", "file_path": "src/Cache.swift", "start_line": 5, "end_line": 15, "source": "func evict() {}", "changed_lines": [{"line": 8, "marker": "+", "code": "cache.removeValue(forKey: key)"}], "is_modified": true}, "callees": [], "callers": [], "data_types": [], "constants_and_globals": [], "diff_context": {"total_lines_added": 1, "total_lines_removed": 0, "files_changed_in_diff": ["src/Cache.swift"]}, "collection_notes": []}
+```

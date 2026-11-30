@@ -34,6 +34,11 @@ from ..utils.file_content_provider import FileContentProvider
 from ..utils.file_filter_util import matches_path_components
 from ..core.exceptions import RepositoryNotFoundError, RepositoryError, GitOperationError
 
+# Deadline for every git subprocess invocation in this module. Configurable
+# per instance via the constructor so slow, very large repos are not forced
+# to this default.
+DEFAULT_GIT_TIMEOUT_SECONDS = 120
+
 
 class BaseDiffAnalyzer(ABC):
     """Base class for git diff analyzers with common repository and commit management functionality."""
@@ -41,7 +46,8 @@ class BaseDiffAnalyzer(ABC):
     def __init__(self, repo_dir: str, config: dict, out_dir: str,
                  c1: Optional[str] = None, c2: Optional[str] = None,
                  branch1: Optional[str] = None, branch2: Optional[str] = None,
-                 branch: Optional[str] = None):
+                 branch: Optional[str] = None,
+                 git_timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS):
         """
         Initialize the Base Diff Analyzer.
 
@@ -54,9 +60,11 @@ class BaseDiffAnalyzer(ABC):
             branch1: First branch name (optional if using commits)
             branch2: Second branch name (optional if using commits)
             branch: Branch to checkout from origin (optional - defaults to current branch)
+            git_timeout_seconds: Deadline for every git subprocess call made by this analyzer
         """
         self.repo_checkout_dir = Path(repo_dir).resolve()
         self.config = config
+        self._git_timeout_seconds = git_timeout_seconds
         
         # Extract repository name from the directory name
         repo_name = self.repo_checkout_dir.name
@@ -143,14 +151,15 @@ class BaseDiffAnalyzer(ABC):
                         self.logger.warning(f"Could not get current branch via GitPython: {e}")
                 else:
                     result = subprocess.run(['git', 'branch', '--show-current'],
-                                          cwd=self.repo_checkout_dir, capture_output=True, text=True)
+                                          cwd=self.repo_checkout_dir, capture_output=True, text=True,
+                                          timeout=self._git_timeout_seconds)
                     if result.returncode == 0:
                         current_branch = result.stdout.strip()
                         self.logger.info(f"Using current branch: {current_branch}")
-                    
-        except subprocess.CalledProcessError as e:
+
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
             self.logger.error(f"Failed to setup repository: {e}")
-            raise
+            raise GitOperationError("git branch --show-current", str(e)) from e
 
     def _checkout_branch(self) -> None:
         """
@@ -159,20 +168,22 @@ class BaseDiffAnalyzer(ABC):
         try:
             # First, try to checkout the branch if it exists locally
             result = subprocess.run(['git', 'checkout', self.branch],
-                                  cwd=self.repo_checkout_dir, capture_output=True, text=True)
-            
+                                  cwd=self.repo_checkout_dir, capture_output=True, text=True,
+                                  timeout=self._git_timeout_seconds)
+
             if result.returncode == 0:
                 self.logger.info(f"Checked out existing local branch: {self.branch}")
             else:
                 # Branch doesn't exist locally, try to checkout from origin
                 self.logger.info(f"Local branch {self.branch} not found, checking out from origin")
                 subprocess.run(['git', 'checkout', '-b', self.branch, f'origin/{self.branch}'],
-                             cwd=self.repo_checkout_dir, check=True, capture_output=True)
+                             cwd=self.repo_checkout_dir, check=True, capture_output=True,
+                             timeout=self._git_timeout_seconds)
                 self.logger.info(f"Checked out branch from origin: {self.branch}")
-                
-        except subprocess.CalledProcessError as e:
+
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
             self.logger.error(f"Failed to checkout branch {self.branch}: {e}")
-            raise
+            raise GitOperationError(f"git checkout {self.branch}", str(e)) from e
 
     def find_parent_commit(self, commit_hash: str) -> str:
         """
@@ -190,14 +201,15 @@ class BaseDiffAnalyzer(ABC):
                 cwd=self.repo_checkout_dir,
                 capture_output=True,
                 text=True,
-                check=True
+                check=True,
+                timeout=self._git_timeout_seconds,
             )
             parent_hash = result.stdout.strip()
             self.logger.info(f"Found parent commit {parent_hash} for {commit_hash}")
             return parent_hash
-        except subprocess.CalledProcessError as e:
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
             self.logger.error(f"Failed to find parent commit for {commit_hash}: {e}")
-            raise
+            raise GitOperationError(f"git rev-parse {commit_hash}^", str(e)) from e
 
     def get_commit_timestamp(self, commit_hash: str) -> int:
         """
@@ -215,13 +227,14 @@ class BaseDiffAnalyzer(ABC):
                 cwd=self.repo_checkout_dir,
                 capture_output=True,
                 text=True,
-                check=True
+                check=True,
+                timeout=self._git_timeout_seconds,
             )
             timestamp = int(result.stdout.strip())
             return timestamp
-        except subprocess.CalledProcessError as e:
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
             self.logger.error(f"Failed to get timestamp for commit {commit_hash}: {e}")
-            raise
+            raise GitOperationError(f"git show -s --format=%ct {commit_hash}", str(e)) from e
 
     def resolve_branch_to_commit(self, branch_name: str) -> str:
         """
@@ -239,14 +252,15 @@ class BaseDiffAnalyzer(ABC):
                 cwd=self.repo_checkout_dir,
                 capture_output=True,
                 text=True,
-                check=True
+                check=True,
+                timeout=self._git_timeout_seconds,
             )
             commit_hash = result.stdout.strip()
             self.logger.info(f"Resolved branch '{branch_name}' to commit {commit_hash}")
             return commit_hash
-        except subprocess.CalledProcessError as e:
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
             self.logger.error(f"Failed to resolve branch '{branch_name}' to commit: {e}")
-            raise
+            raise GitOperationError(f"git rev-parse {branch_name}", str(e)) from e
 
     def determine_commit_order(self) -> None:
         """Determine which commit is newer and set old_commit_hash and new_commit_hash."""
@@ -290,9 +304,10 @@ class BaseDiffAnalyzer(ABC):
                 cwd=self.repo_checkout_dir,
                 capture_output=True,
                 text=True,
-                check=True
+                check=True,
+                timeout=self._git_timeout_seconds,
             )
-            
+
             all_changed_files = result.stdout.strip().split('\n') if result.stdout.strip() else []
             self.logger.info(f"Found {len(all_changed_files)} total changed files")
 
@@ -305,10 +320,12 @@ class BaseDiffAnalyzer(ABC):
                 self.logger.debug(f"Changed file: {file_path}")
 
             return self.changed_files
-            
-        except subprocess.CalledProcessError as e:
+
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
             self.logger.error(f"Failed to get changed files: {e}")
-            raise
+            raise GitOperationError(
+                f"git diff --name-only {self.old_commit_hash} {self.new_commit_hash}", str(e)
+            ) from e
 
     def _filter_files_by_exclude_directories(self, files: List[str]) -> List[str]:
         """
@@ -377,11 +394,12 @@ class BaseDiffAnalyzer(ABC):
         """
         try:
             subprocess.run(['git', 'checkout', commit_hash],
-                         cwd=self.repo_checkout_dir, check=True, capture_output=True)
+                         cwd=self.repo_checkout_dir, check=True, capture_output=True,
+                         timeout=self._git_timeout_seconds)
             self.logger.info(f"Checked out commit {commit_hash}")
-        except subprocess.CalledProcessError as e:
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
             self.logger.error(f"Failed to checkout commit {commit_hash}: {e}")
-            raise
+            raise GitOperationError(f"git checkout {commit_hash}", str(e)) from e
 
     def _clear_diff_output_directory(self) -> None:
         """

@@ -167,17 +167,15 @@ class PathDiscovery:
             if len(path) - 1 > self.max_path_depth:
                 continue
 
-            # Check if current node is a sink (and not the source itself at depth 0)
-            if current in sink_set and current != source:
+            # Record a flow when the current node is a sink. The source itself
+            # counts too: a handler that parses input and calls memcpy inline
+            # produces a zero-length flow.
+            # Auth/entitlement checks are security gates, not targets. They are
+            # not recorded as standalone flows (they produce trivially
+            # not-vulnerable results), but BFS continues past them.
+            if current in sink_set:
                 category = sink_functions.get(current, "unknown")
-
-                if category == "authentication_authorization":
-                    # Auth/entitlement checks are security gates, not targets.
-                    # Don't record them as standalone flows — they produce
-                    # trivially-not-vulnerable results.  Continue BFS past
-                    # them so we discover the real sinks they protect.
-                    pass  # fall through to callee expansion below
-                else:
+                if category != "authentication_authorization":
                     pair_key = (source, current)
                     count = pair_counts.get(pair_key, 0)
                     if count < self.max_paths_per_pair:
@@ -189,10 +187,11 @@ class PathDiscovery:
                             "path": list(path),
                             "path_length": len(path) - 1,
                         })
-                    # Taint terminates at real sinks
-                    continue
 
-            # Expand to callees
+            # Expand to callees, also past sinks, so deeper sinks are found
+            # (e.g. source → logWrapper (sink) → copyHelper (sink)).
+            if len(path) - 1 == self.max_path_depth:
+                continue
             for callee in self.graph.get_outgoing_edges(current):
                 if callee not in path:  # cycle avoidance within this path
                     queue.append((callee, path + [callee]))

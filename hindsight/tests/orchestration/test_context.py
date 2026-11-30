@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from hindsight.core.constants import CODE_ANALYZER_DEFAULT_WORKERS
 from hindsight.orchestration import AnalysisContext
 
 
@@ -68,3 +69,12 @@ def test_context_ensure_directories_is_idempotent(tmp_path):
     ctx.ensure_directories()
     assert (tmp_path / "out" / "src" / "results").exists()
     assert (tmp_path / "out" / "src" / "context_bundles").exists()
+
+
+def test_context_max_workers_defaults_to_code_analyzer_default():
+    ctx = AnalysisContext.from_config(
+        repo_path="/tmp/myrepo",
+        config={},
+        output_base_dir="/tmp/out",
+    )
+    assert ctx.max_workers == CODE_ANALYZER_DEFAULT_WORKERS

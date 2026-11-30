@@ -33,9 +33,10 @@ from .affected_function_detector import AffectedFunctionDetector, extract_change
 from ..analyzers.analysis_runner_mixins import UnifiedIssueFilterMixin, ReportGeneratorMixin
 from ..issue_filter.unified_issue_filter import create_unified_filter
 from ..core.lang_util.all_supported_extensions import ALL_SUPPORTED_EXTENSIONS
-from ..core.constants import MAX_CHARACTERS_PER_DIFF_ANALYSIS, DEFAULT_NUM_BLOCKS_TO_ANALYZE, DEFAULT_LLM_MODEL, MAX_FILES_PER_DIFF_CHUNK, DEFAULT_LLM_API_END_POINT, MAX_SUPPORTED_FILE_COUNT, MAX_FUNCTION_BODY_LENGTH, DEFAULT_MAX_TOKENS, DIFF_ANALYZER_DEFAULT_WORKERS, LLM_PROVIDER_RATE_LIMIT, LLM_PROVIDER_RATE_WINDOW_SECONDS, CALL_TREE_ANALYSIS_MAX_DEPTH, CALL_TREE_ANALYSIS_MAX_CHARS, CALL_TREE_ANALYSIS_MAX_NODES
+from ..core.constants import MAX_CHARACTERS_PER_DIFF_ANALYSIS, DEFAULT_NUM_BLOCKS_TO_ANALYZE, DEFAULT_LLM_MODEL, MAX_FILES_PER_DIFF_CHUNK, DEFAULT_LLM_API_END_POINT, MAX_SUPPORTED_FILE_COUNT, MAX_FUNCTION_BODY_LENGTH, DEFAULT_MAX_TOKENS, CODE_ANALYZER_DEFAULT_WORKERS, LLM_PROVIDER_RATE_LIMIT, LLM_PROVIDER_RATE_WINDOW_SECONDS, CALL_TREE_ANALYSIS_MAX_DEPTH, CALL_TREE_ANALYSIS_MAX_CHARS, CALL_TREE_ANALYSIS_MAX_NODES
 from ..core.call_tree import CallTreeBuilder, RootSelector
 from ..core.errors import AnalyzerErrorCode, AnalysisResult
+from ..core.exceptions import GitOperationError
 from ..core.proj_util.file_or_directory_summary_generator import FileOrDirectorySummaryGenerator
 from ..core.prompts.prompt_builder import PromptBuilder
 from ..report.report_generator import generate_html_report
@@ -43,10 +44,11 @@ from ..utils.file_util import clear_directory_contents
 from ..utils.log_util import setup_default_logging, get_logger
 from ..utils.config_util import get_api_key_from_config, get_llm_provider_type
 from ..utils.output_directory_provider import OutputDirectoryProvider
-from ..core.errors import AnalyzerErrorCode, AnalysisResult
 
 from ..results_store.code_analysis_publisher import CodeAnalysisResultsPublisher
 from ..results_store.code_analysys_results_local_fs_subscriber import CodeAnalysysResultsLocalFSSubscriber
+
+GIT_COMMAND_TIMEOUT_SECONDS = 120
 
 
 class GitSimpleCommitAnalyzer(UnifiedIssueFilterMixin, ReportGeneratorMixin, BaseDiffAnalyzer):
@@ -121,9 +123,10 @@ class GitSimpleCommitAnalyzer(UnifiedIssueFilterMixin, ReportGeneratorMixin, Bas
                 cwd=self.repo_checkout_dir,
                 capture_output=True,
                 text=True,
-                check=True
+                check=True,
+                timeout=GIT_COMMAND_TIMEOUT_SECONDS
             )
-            
+
             diff_content = result.stdout
             self.logger.info(f"Generated diff with {len(diff_content)} characters")
 
@@ -132,7 +135,8 @@ class GitSimpleCommitAnalyzer(UnifiedIssueFilterMixin, ReportGeneratorMixin, Bas
                 cwd=self.repo_checkout_dir,
                 capture_output=True,
                 text=True,
-                check=True
+                check=True,
+                timeout=GIT_COMMAND_TIMEOUT_SECONDS
             )
             
             all_changed_files = files_result.stdout.strip().split('\n') if files_result.stdout.strip() else []
@@ -171,9 +175,12 @@ class GitSimpleCommitAnalyzer(UnifiedIssueFilterMixin, ReportGeneratorMixin, Bas
             
             return self.diff_content
             
+        except subprocess.TimeoutExpired as e:
+            self.logger.error(f"Timed out generating diff: {e}")
+            raise GitOperationError("git diff", f"timed out after {GIT_COMMAND_TIMEOUT_SECONDS}s") from e
         except subprocess.CalledProcessError as e:
             self.logger.error(f"Failed to generate diff: {e}")
-            raise
+            raise GitOperationError("git diff", str(e)) from e
 
     def _filter_files_by_extensions(self, files: List[str]) -> List[str]:
         """
@@ -270,14 +277,12 @@ class GitSimpleCommitAnalyzer(UnifiedIssueFilterMixin, ReportGeneratorMixin, Bas
                 self.logger.warning("No merged functions file available - keeping original diff context")
                 return diff_content
 
-            import tempfile
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.diff', delete=False) as temp_diff:
-                temp_diff.write(diff_content)
-                temp_diff_path = temp_diff.name
-            
-            try:
-                with tempfile.NamedTemporaryFile(mode='w', suffix='.diff', delete=False) as temp_output:
-                    temp_output_path = temp_output.name
+            with tempfile.TemporaryDirectory() as temp_dir:
+                temp_diff_path = os.path.join(temp_dir, "input.diff")
+                temp_output_path = os.path.join(temp_dir, "output.diff")
+
+                with open(temp_diff_path, 'w', encoding='utf-8') as temp_diff:
+                    temp_diff.write(diff_content)
 
                 success = DiffContextExpander.expand_diff_with_function_context(
                     repo_path=str(self.repo_checkout_dir),
@@ -286,25 +291,17 @@ class GitSimpleCommitAnalyzer(UnifiedIssueFilterMixin, ReportGeneratorMixin, Bas
                     merged_functions_path=merged_functions_path,
                     output_file_path=temp_output_path
                 )
-                
+
                 if success:
                     with open(temp_output_path, 'r', encoding='utf-8') as f:
                         expanded_diff = f.read()
-                    
+
                     self.logger.info("Successfully expanded diff context using fixed diff enhancement utility")
                     return expanded_diff
                 else:
                     self.logger.warning("Diff expansion failed - keeping original diff context")
                     return diff_content
-                    
-            finally:
-                import os
-                try:
-                    os.unlink(temp_diff_path)
-                    os.unlink(temp_output_path)
-                except OSError:
-                    pass
-            
+
         except Exception as e:
             self.logger.warning(f"Failed to expand diff context with fixed utility: {e}")
             return diff_content
@@ -594,11 +591,10 @@ class GitSimpleCommitAnalyzer(UnifiedIssueFilterMixin, ReportGeneratorMixin, Bas
         except Exception:
             dtu = None
 
-        issue_filter = (
-            self.unified_issue_filter.filter_issues
-            if self.unified_issue_filter is not None
-            else None
-        )
+        # Pass the filter object itself (not the bound sync method) so the
+        # pipeline can dispatch to `afilter_issues` and run Level 2/3 on the
+        # session's shared client instead of a private one per level.
+        issue_filter = self.unified_issue_filter if self.unified_issue_filter is not None else None
 
         def _token_callback(input_tokens: int, output_tokens: int) -> None:
             if self.token_tracker is None:
@@ -1207,27 +1203,24 @@ class GitSimpleCommitAnalyzer(UnifiedIssueFilterMixin, ReportGeneratorMixin, Bas
                 output_provider = get_output_directory_provider()
                 artifacts_dir = output_provider.get_repo_artifacts_dir()
 
-                deduper = IssueDeduper(
+                with IssueDeduper(
                     artifacts_dir=artifacts_dir,
                     analyzer_type="diff_analysis",
                     threshold=self.config.get('dedupe_threshold', 0.85)
-                )
-                
-                original_count = len(issues)
-                issues = deduper.dedupe(issues)
-                
-                dedupe_stats = deduper.get_stats()
-                self.logger.info(
-                    f"Deduplication: {dedupe_stats['total_input']} issues -> "
-                    f"{dedupe_stats['unique_output']} unique "
-                    f"({dedupe_stats['duplicates_removed']} duplicates removed: "
-                    f"{dedupe_stats['exact_matches']} exact, "
-                    f"{dedupe_stats['semantic_matches']} semantic)"
-                )
-                self.logger.info(f"Vector DB stored at: {dedupe_stats['db_path']}")
+                ) as deduper:
+                    original_count = len(issues)
+                    issues = deduper.dedupe(issues)
 
-                deduper.cleanup()
-                
+                    dedupe_stats = deduper.get_stats()
+                    self.logger.info(
+                        f"Deduplication: {dedupe_stats['total_input']} issues -> "
+                        f"{dedupe_stats['unique_output']} unique "
+                        f"({dedupe_stats['duplicates_removed']} duplicates removed: "
+                        f"{dedupe_stats['exact_matches']} exact, "
+                        f"{dedupe_stats['semantic_matches']} semantic)"
+                    )
+                    self.logger.info(f"Vector DB stored at: {dedupe_stats['db_path']}")
+
             except Exception as e:
                 self.logger.warning(f"Issue deduplication failed, continuing with all issues: {e}")
 
@@ -1592,8 +1585,8 @@ class GitSimpleCommitAnalyzer(UnifiedIssueFilterMixin, ReportGeneratorMixin, Bas
             raise
 
 
-def main():
-    """Main entry point for the git simple commit analyzer."""
+def build_arg_parser() -> argparse.ArgumentParser:
+    """CLI surface. Exposed separately so tests can exercise flag parsing."""
     parser = argparse.ArgumentParser(
         description="Analyze code changes between git commits using LLM analysis with selective AST generation",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1664,8 +1657,8 @@ Examples:
     parser.add_argument(
         "--max-analysis-workers",
         type=int,
-        default=1,
-        help="Number of functions/chunks analyzed concurrently (LLM analysis fan-out). Overrides 'max_analysis_workers' in the config. Default: 1"
+        default=CODE_ANALYZER_DEFAULT_WORKERS,
+        help=f"Number of functions/chunks analyzed concurrently (LLM analysis fan-out). Overrides 'max_analysis_workers' in the config. Default: {CODE_ANALYZER_DEFAULT_WORKERS}"
     )
 
     parser.add_argument(
@@ -1674,6 +1667,12 @@ Examples:
         help="Generate HTML report from existing analysis files without running analysis. Requires --config to locate artifacts."
     )
 
+    return parser
+
+
+def main():
+    """Main entry point for the git simple commit analyzer."""
+    parser = build_arg_parser()
     args = parser.parse_args()
 
     try:
@@ -1698,7 +1697,7 @@ Examples:
         config = load_and_validate_config(args.config)
 
         # Set the analysis fan-out (concurrent function/chunk analyses).
-        # CLI-authoritative; becomes AnalysisContext.max_workers. Default 1.
+        # CLI-authoritative; becomes AnalysisContext.max_workers.
         config['max_analysis_workers'] = args.max_analysis_workers
         print(f"🔧 Using max_analysis_workers: {args.max_analysis_workers}")
 

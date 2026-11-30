@@ -21,6 +21,8 @@ import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from pydantic import ValidationError as PydanticValidationError
+
 from ..core.constants import (
     SINK_ANALYSIS_RATE_LIMIT,
     SINK_ANALYSIS_DEFAULT_WORKERS,
@@ -31,8 +33,16 @@ from ..core.constants import (
     LLM_PROVIDER_RATE_WINDOW_SECONDS,
 )
 from ..llm.rate_limit import AsyncRateLimiter as RateLimiter
+from ..llm.tool_protocol import extract_answer_block
+from ..core.knowledge import KnowledgeStore
 from ..core.lang_util.code_navigation import CodeNavigationServer
 from ..utils.log_util import get_logger
+from .data_flow import sink_prompts
+from .data_flow.classification_schema import SinkClassification
+from .data_flow.knowledge_injection import prior_knowledge_block
+from .data_flow.knowledge_toolset import KNOWLEDGE_SUBJECT
+from .data_flow.llm_conversation import run_tool_conversation
+from .data_flow.worker_pool import run_bounded
 
 logger = get_logger(__name__)
 
@@ -57,6 +67,7 @@ class SinkAnalyzer:
         batch_size: int = SINK_ANALYSIS_BATCH_SIZE,
         context_window: int = 200_000,
         on_result_callback: Optional[Callable[[str, bool, str, str], None]] = None,
+        knowledge_store: Optional[KnowledgeStore] = None,
     ):
         """
         Args:
@@ -68,6 +79,10 @@ class SinkAnalyzer:
             batch_size: Max functions per batched LLM call
             context_window: Model context window in tokens
             on_result_callback: Optional callback(func_name, is_sink, reason, category)
+            knowledge_store: Optional shared `KnowledgeStore`. When given, stored function
+                summaries are added to the batch user prompt; no knowledge tools are
+                offered and no learnings are stored (classification verdicts are cached
+                separately and are not code facts).
         """
         self.mcp_server = mcp_server
         self.llm_request_fn = llm_request_fn
@@ -78,6 +93,7 @@ class SinkAnalyzer:
         self.batch_size = batch_size
         self.context_window = context_window
         self._on_result_callback = on_result_callback
+        self.knowledge_store = knowledge_store
         # func_name -> (is_sink, reason, category)
         self._results: Dict[str, Tuple[bool, str, str]] = {}
 
@@ -92,24 +108,10 @@ class SinkAnalyzer:
     # ─── Batch prompt building ───────────────────────────────────────────
 
     def _build_batch_system_prompt(self) -> str:
-        return _BATCH_SYSTEM_PROMPT
+        return sink_prompts.batch_system_prompt()
 
     def _build_batch_user_prompt(self, batch: List[Dict[str, str]]) -> str:
-        parts = [
-            "Analyze the following functions and determine whether each is a security-relevant data sink.\n"
-            "For each function, examine its source code, what operations it performs, and whether attacker-controlled data reaching it could have security impact.\n\n"
-        ]
-
-        for item in batch:
-            parts.append(f"---\n## Function ID: `{item['id']}`\n")
-            parts.append(f"**Name:** `{item['function_name']}`\n\n")
-            parts.append(f"**Source code:**\n```\n{item['body']}\n```\n\n")
-
-        parts.append(
-            "---\n\nNow analyze ALL functions above and respond with the JSON array "
-            "containing one result per function (matched by `id`)."
-        )
-        return "".join(parts)
+        return sink_prompts.batch_user_prompt(batch)
 
     # ─── Batch response parsing ──────────────────────────────────────────
 
@@ -229,6 +231,9 @@ class SinkAnalyzer:
     async def _analyze_batch(self, batch: List[Dict[str, str]]) -> Dict[str, Tuple[bool, str, str]]:
         system_prompt = self._build_batch_system_prompt()
         user_prompt = self._build_batch_user_prompt(batch)
+        summaries = await self._stored_summaries_block(batch)
+        if summaries:
+            user_prompt = f"{user_prompt}\n\n{summaries}"
         messages = [{"role": "user", "content": user_prompt}]
 
         await self.rate_limiter.acquire()
@@ -236,7 +241,7 @@ class SinkAnalyzer:
         try:
             response_text = await self.llm_request_fn(system_prompt, messages)
         except Exception as e:
-            logger.error(f"LLM sink batch request failed: {e}")
+            logger.exception(f"LLM sink batch request failed: {e}")
             return {}
 
         if not response_text:
@@ -251,211 +256,92 @@ class SinkAnalyzer:
 
         return results
 
+    async def _stored_summaries_block(self, batch: List[Dict[str, str]]) -> Optional[str]:
+        """Prior function summaries for this batch, or None. No tools are offered for this lookup."""
+        return await prior_knowledge_block(
+            self.knowledge_store, KNOWLEDGE_SUBJECT, (item["function_name"] for item in batch)
+        )
+
     # ─── Single-function fallback ────────────────────────────────────────
 
     def _build_single_system_prompt(self) -> str:
-        tool_descriptions = self.mcp_server.get_tool_descriptions()
-        return f"""{_SINGLE_SYSTEM_PROMPT_PREFIX}
-
-You have access to code navigation tools to inspect the function's source code and call relationships.
-
-{tool_descriptions}
-
-ANALYSIS PROCESS:
-1. First, read the function body using get_function_body
-2. Examine what operations it performs — does it write, execute, allocate, dispatch, or mutate state?
-3. If needed, check callees (get_callees) to see if it delegates to security-sensitive operations
-4. Check callers (get_callers) to understand what data flows into this function
-
-## REQUIRED OUTPUT FORMAT
-
-When you have gathered enough information, you MUST respond with ONLY a JSON object matching this exact schema:
-
-```json
-{{"is_sink": <boolean>, "reason": "<brief one-sentence explanation>", "category": "<sink category or none>"}}
-```
-
-### JSON Schema:
-- `is_sink` (boolean, required): `true` if the function is a security-relevant sink, `false` otherwise.
-- `reason` (string, required): A brief explanation (one sentence) of why you classified it this way.
-- `category` (string, required): The sink category from the list above, or `"none"` if not a sink.
-
-### Examples of correct final output:
-
-Example 1 — function that executes a command:
-```json {{"is_sink": true, "reason": "Passes a string argument to a process-spawning API, enabling command injection if input is attacker-controlled.", "category": "process_execution"}}```
-
-Example 2 — pure computation:
-```json {{"is_sink": false, "reason": "Pure arithmetic computation that does not perform any I/O or state mutation.", "category": "none"}}```
-
-### IMPORTANT RULES:
-- Your final answer MUST be a JSON object with exactly three keys: `is_sink`, `reason`, `category`
-- Do NOT return a JSON array
-- Do NOT omit any fields
-- Do NOT include extra keys
-- Wrap your final JSON in ```json ... ``` code fence
-"""
+        return sink_prompts.single_system_prompt(self.mcp_server.get_tool_descriptions())
 
     def _build_single_user_prompt(self, function_name: str) -> str:
-        return f"""Analyze whether the function `{function_name}` is a security-relevant data sink.
+        return sink_prompts.single_user_prompt(function_name)
 
-Use the code navigation tools to inspect its source code and determine if it performs any security-sensitive operations that would be dangerous if reached by attacker-controlled data.
-"""
-
-    def _extract_json_tool_requests(self, text: str) -> List[Dict[str, Any]]:
-        pattern = r'```json\s*(\{[^`]*?\})\s*```'
-        matches = re.findall(pattern, text, re.DOTALL)
-        results = []
-        for match_text in matches:
-            try:
-                parsed = json.loads(match_text)
-                if "tool" in parsed:
-                    results.append(parsed)
-            except json.JSONDecodeError:
-                continue
-        return results
+    def _tuple_from_parsed(self, parsed: Optional[Dict[str, Any]]) -> Optional[Tuple[bool, str, str]]:
+        """Validate a parsed final-answer block against `SinkClassification`, or None if invalid."""
+        if parsed is None:
+            return None
+        try:
+            classification = SinkClassification.model_validate(parsed)
+        except PydanticValidationError as exc:
+            logger.warning(f"Invalid sink classification output {parsed!r}: {exc}")
+            return None
+        return (classification.is_sink, classification.reason, classification.category)
 
     def _extract_final_answer(self, text: str) -> Optional[Tuple[bool, str, str]]:
-        pattern = r'```json\s*(\{[^`]*?\})\s*```'
-        matches = re.findall(pattern, text, re.DOTALL)
-        for match_text in reversed(matches):
-            try:
-                parsed = json.loads(match_text)
-                if self._validate_single_output_schema(parsed):
-                    return (bool(parsed["is_sink"]), str(parsed["reason"]), str(parsed.get("category", "none")))
-            except (json.JSONDecodeError, KeyError, TypeError):
-                continue
-        try:
-            last_brace = text.rfind('{')
-            if last_brace >= 0:
-                candidate = text[last_brace:]
-                end_brace = candidate.find('}')
-                if end_brace >= 0:
-                    parsed = json.loads(candidate[:end_brace + 1])
-                    if self._validate_single_output_schema(parsed):
-                        return (bool(parsed["is_sink"]), str(parsed["reason"]), str(parsed.get("category", "none")))
-        except (json.JSONDecodeError, KeyError, TypeError):
-            pass
-        return None
-
-    def _validate_single_output_schema(self, parsed: Any) -> bool:
-        if not isinstance(parsed, dict):
-            return False
-        if "is_sink" not in parsed:
-            return False
-        if not isinstance(parsed["is_sink"], bool):
-            return False
-        if "reason" not in parsed:
-            return False
-        if not isinstance(parsed["reason"], str):
-            return False
-        if "tool" in parsed:
-            return False
-        return True
+        return self._tuple_from_parsed(extract_answer_block(text, "is_sink"))
 
     async def _analyze_single_function(self, function_name: str) -> Tuple[bool, str, str]:
         system_prompt = self._build_single_system_prompt()
-        messages = [{"role": "user", "content": self._build_single_user_prompt(function_name)}]
+        user_prompt = self._build_single_user_prompt(function_name)
 
-        for iteration in range(self.max_tool_iterations):
-            await self.rate_limiter.acquire()
+        result = await run_tool_conversation(
+            llm_request_fn=self.llm_request_fn,
+            rate_limiter=self.rate_limiter,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            execute_tool=self.mcp_server.execute_tool,
+            answer_key="is_sink",
+            max_iterations=self.max_tool_iterations,
+            final_answer_prompt=sink_prompts.final_answer_prompt(),
+        )
 
-            try:
-                response_text = await self.llm_request_fn(system_prompt, messages)
-            except Exception as e:
-                logger.error(f"LLM request failed for {function_name}: {e}")
-                return (False, "LLM request failed", "none")
+        answer = self._tuple_from_parsed(result.answer)
+        if answer is not None:
+            return answer
 
-            if not response_text:
-                logger.warning(f"Empty LLM response for {function_name}")
-                return (False, "Empty LLM response", "none")
+        reason = result.error or "No answer produced"
+        logger.warning(f"Could not get valid answer for {function_name}, defaulting to False: {reason}")
+        return (False, reason, "none")
 
-            answer = self._extract_final_answer(response_text)
-            tool_requests = self._extract_json_tool_requests(response_text)
-            tool_requests = [t for t in tool_requests if "tool" in t and "is_sink" not in t]
-
-            if answer is not None and not tool_requests:
-                return answer
-
-            if not tool_requests:
-                if answer is not None:
-                    return answer
-                logger.debug(f"No tool requests or final answer for {function_name}, defaulting to False")
-                return (False, "No answer produced", "none")
-
-            messages.append({"role": "assistant", "content": response_text})
-            tool_results_parts = []
-            for tool_req in tool_requests:
-                tool_name = tool_req.pop("tool")
-                result = self.mcp_server.execute_tool(tool_name, tool_req)
-                tool_results_parts.append(f"[TOOL_RESULT: {tool_name}]\n{result}")
-
-            tool_results_message = "\n\n".join(tool_results_parts)
-            messages.append({"role": "user", "content": tool_results_message})
-
-            if answer is not None and iteration == self.max_tool_iterations - 1:
-                return answer
-
-        logger.debug(f"Max iterations for {function_name}, sending final schema enforcement")
-        await self.rate_limiter.acquire()
-        messages.append({"role": "user", "content": (
-            "You have reached the maximum number of tool calls. "
-            "Based on everything you have seen so far, provide your FINAL answer NOW.\n\n"
-            "Respond with ONLY:\n"
-            '```json\n{"is_sink": <true or false>, "reason": "<brief explanation>", "category": "<category or none>"}\n```'
-        )})
-        try:
-            response_text = await self.llm_request_fn(system_prompt, messages)
-            answer = self._extract_final_answer(response_text)
-            if answer is not None:
-                return answer
-        except Exception as e:
-            logger.error(f"Final LLM request failed for {function_name}: {e}")
-
-        logger.warning(f"Could not get valid answer for {function_name}, defaulting to False")
-        return (False, "Max iterations exhausted without valid answer", "none")
 
     # ─── Worker and orchestration ────────────────────────────────────────
 
-    async def _batch_worker(
-        self, queue: asyncio.Queue, results: Dict[str, Tuple[bool, str, str]], total: int
+    async def _handle_batch(
+        self, batch: List[Dict[str, str]], results: Dict[str, Tuple[bool, str, str]], total: int
     ) -> None:
-        while True:
-            try:
-                batch = queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
+        """Analyze one batch and record its results. Catches its own errors (`run_bounded` contract)."""
+        try:
+            batch_results = await self._analyze_batch(batch)
 
-            try:
-                batch_results = await self._analyze_batch(batch)
+            for func_name, (is_sink, reason, category) in batch_results.items():
+                results[func_name] = (is_sink, reason, category)
+                logger.info(f"  [{len(results)}/{total}] {func_name}: is_sink={is_sink} [{category}] ({reason})")
+                if self._on_result_callback:
+                    self._on_result_callback(func_name, is_sink, reason, category)
 
-                for func_name, (is_sink, reason, category) in batch_results.items():
+            missing_funcs = [
+                item['function_name'] for item in batch
+                if item['function_name'] not in batch_results
+            ]
+            for func_name in missing_funcs:
+                try:
+                    is_sink, reason, category = await self._analyze_single_function(func_name)
                     results[func_name] = (is_sink, reason, category)
-                    logger.info(f"  [{len(results)}/{total}] {func_name}: is_sink={is_sink} [{category}] ({reason})")
+                    logger.info(f"  [{len(results)}/{total}] {func_name}: is_sink={is_sink} [{category}] ({reason}) [single-retry]")
                     if self._on_result_callback:
                         self._on_result_callback(func_name, is_sink, reason, category)
+                except Exception as e:
+                    logger.exception(f"Single-function retry failed for {func_name}: {e}")
+                    results[func_name] = (False, f"Error: {e}", "none")
 
-                missing_funcs = [
-                    item['function_name'] for item in batch
-                    if item['function_name'] not in batch_results
-                ]
-                for func_name in missing_funcs:
-                    try:
-                        is_sink, reason, category = await self._analyze_single_function(func_name)
-                        results[func_name] = (is_sink, reason, category)
-                        logger.info(f"  [{len(results)}/{total}] {func_name}: is_sink={is_sink} [{category}] ({reason}) [single-retry]")
-                        if self._on_result_callback:
-                            self._on_result_callback(func_name, is_sink, reason, category)
-                    except Exception as e:
-                        logger.error(f"Single-function retry failed for {func_name}: {e}")
-                        results[func_name] = (False, f"Error: {e}", "none")
-
-            except Exception as e:
-                logger.error(f"Error analyzing sink batch: {e}")
-                for item in batch:
-                    results[item['function_name']] = (False, f"Error: {e}", "none")
-            finally:
-                queue.task_done()
+        except Exception as e:
+            logger.exception(f"Error analyzing sink batch: {e}")
+            for item in batch:
+                results[item['function_name']] = (False, f"Error: {e}", "none")
 
     async def analyze_all(self, function_names: List[str]) -> Dict[str, Tuple[bool, str, str]]:
         """
@@ -465,28 +351,19 @@ Use the code navigation tools to inspect its source code and determine if it per
             Dictionary mapping function_name -> (is_sink, reason, category) tuple
         """
         logger.info(f"Starting sink analysis for {len(function_names)} functions "
-                    f"(workers={self.max_workers}, rate_limit={self.rate_limiter.max_requests_per_minute}/{self.rate_limiter.window_seconds}s, "
+                    f"(workers={self.max_workers}, rate_limit={self.rate_limiter.max_requests}/{self.rate_limiter.window_seconds}s, "
                     f"batch_size={self.batch_size})")
 
         logger.info(f"Pre-fetching function bodies for {len(function_names)} functions...")
-        bodies = self._prefetch_function_bodies(function_names)
+        bodies = await asyncio.to_thread(self._prefetch_function_bodies, function_names)
         logger.info(f"Pre-fetched {len(bodies)} function bodies")
 
         batches = self._create_batches(function_names, bodies)
         logger.info(f"Created {len(batches)} batches (avg {len(function_names)/max(len(batches),1):.1f} functions/batch)")
 
-        queue: asyncio.Queue = asyncio.Queue()
-        for batch in batches:
-            queue.put_nowait(batch)
-
         results: Dict[str, Tuple[bool, str, str]] = {}
         total = len(function_names)
-        workers = [
-            asyncio.create_task(self._batch_worker(queue, results, total))
-            for _ in range(min(self.max_workers, len(batches)))
-        ]
-
-        await asyncio.gather(*workers)
+        await run_bounded(batches, lambda batch: self._handle_batch(batch, results, total), self.max_workers)
         self._results = results
         sink_count = sum(1 for v, _, _ in results.values() if v)
         logger.info(f"Sink analysis complete: {sink_count}/{len(results)} functions are sinks")
@@ -524,257 +401,3 @@ Use the code navigation tools to inspect its source code and determine if it per
                 }
             }
         }
-
-
-# ─── Rate limiter (shared with ExternalInputAnalyzer pattern) ────────────
-
-
-
-# ─── Prompts ─────────────────────────────────────────────────────────────
-
-# Shared preamble used by both batch and single-function modes
-_SINK_CATEGORIES_DESCRIPTION = """
-## SINK CATEGORIES
-
-A "data sink" is any operation where attacker-controlled data reaching it could have security impact.
-Classify each function into one of these categories if it is a sink, or "none" if it is not.
-
-### 1. `process_execution`
-Spawning processes, executing shell commands, interpreting code at runtime.
-Examples across languages:
-- Calling system(), exec(), popen(), subprocess, Runtime.exec(), os/exec
-- eval(), Function() constructor, exec() (Python), dlopen/dlsym
-- Script engine evaluation, template rendering with code execution
-- Loading plugins, dynamic libraries, or modules from paths
-
-### 2. `file_system_write`
-Writing, creating, deleting, renaming, or modifying files and directories, changing permissions.
-Examples:
-- open() for writing, fwrite, writeFile, FileOutputStream, os.WriteFile
-- unlink/remove/delete file operations
-- chmod, chown, setxattr, modifying file metadata
-- Creating symlinks or hard links
-
-### 3. `network_output`
-Sending data over a network connection — HTTP responses, socket writes, DNS lookups with attacker-controlled hostnames.
-Examples:
-- send(), sendto(), write() on sockets, URLSession, HttpURLConnection
-- HTTP response body/header construction
-- WebSocket message sends
-- SMTP, DNS, or other protocol output
-
-### 4. `database_write`
-Executing queries that modify persistent storage — SQL INSERT/UPDATE/DELETE, NoSQL mutations, key-value store writes.
-Examples:
-- SQL query execution (especially with string interpolation)
-- ORM save/update/delete operations
-- Key-value store put/set operations (Redis, LevelDB, NSUserDefaults, SharedPreferences)
-- Core Data / Realm / Room saves
-
-### 5. `memory_operation`
-Buffer copies, array/pointer indexing, or memory allocation where the size, index, or source is attacker-influenced.
-Examples:
-- memcpy, memmove, strncpy with attacker-controlled length
-- Array indexing with unchecked external index
-- malloc/calloc/realloc with attacker-controlled size
-- Buffer reads/writes with computed offsets
-
-### 6. `deserialization`
-Deserializing complex objects from data that may be attacker-influenced — type confusion, code execution, gadget chains.
-Examples:
-- NSKeyedUnarchiver, Java ObjectInputStream, pickle.load, JSON.parse into typed objects
-- Protocol buffer / flatbuffer parsing from untrusted sources
-- YAML/XML parsing with object instantiation (YAML.load, XMLDecoder)
-- Custom binary format parsing
-
-### 7. `authentication_authorization`
-Making access control decisions — verifying credentials, checking permissions, validating tokens.
-Examples:
-- Password comparison / hash verification
-- Token/JWT validation and claims extraction
-- Entitlement/capability checks
-- Role/permission gate functions
-- Session creation or validation
-
-### 8. `cryptographic_operation`
-Cryptographic operations where attacker-controlled input affects key material, plaintext, IV, or algorithm selection.
-Examples:
-- Key derivation (PBKDF2, scrypt, HKDF) with external input
-- Encryption/decryption with attacker-influenced parameters
-- Digital signature creation or verification
-- HMAC computation, hash generation for security purposes
-- Random number generation seeding
-
-### 9. `system_state_modification`
-Changing system-wide or process-wide state — setting system time, modifying system configuration, changing locale/timezone.
-Examples:
-- settimeofday, clock_settime, SetSystemTime
-- System configuration writes (registry, plist, sysctl)
-- Environment variable modification for child processes
-- Kernel parameter changes
-
-### 10. `ipc_output`
-Sending data to other processes via inter-process communication mechanisms.
-Examples:
-- XPC message replies, D-Bus signal emission, Windows named pipes
-- Shared memory writes
-- Unix domain socket sends
-- Android Binder/Intent sends, ContentProvider mutations
-- POSIX message queue writes
-
-### 11. `logging_with_user_data`
-Logging or diagnostic output where attacker-controlled strings are interpolated — format string vulnerabilities, log injection.
-Examples:
-- printf/NSLog/syslog with format strings from external data
-- Log frameworks where user input flows into log messages without sanitization
-- Crash report / analytics payloads containing user-controlled data
-- Audit trail writes with unsanitized input
-
-### 12. `dynamic_dispatch`
-Method resolution, class loading, or function invocation determined by attacker-controlled strings.
-Examples:
-- NSSelectorFromString / performSelector with external string
-- Class.forName / reflection-based instantiation
-- getattr() / importlib with user-controlled module names
-- Dynamic method dispatch based on command strings from IPC
-
-### 13. `url_path_construction`
-Building URLs, file paths, or resource identifiers by concatenating or interpolating attacker-controlled data.
-Examples:
-- String concatenation to form file paths (path traversal)
-- URL construction with user-controlled components (SSRF)
-- Resource identifier building (scheme://host/path from external data)
-- Template-based path construction
-
-### 14. `query_construction`
-Building query strings for databases, search engines, or directory services from external data.
-Examples:
-- SQL string concatenation or interpolation (SQL injection)
-- LDAP query construction
-- XPath/XQuery building
-- GraphQL query string assembly
-- OS command string building (command injection)
-- Regular expression construction from user input (ReDoS)
-
-### 15. `markup_generation`
-Generating HTML, XML, JavaScript, or other interpreted markup from external data — XSS, injection.
-Examples:
-- HTML template rendering with user-controlled variables
-- JavaScript code generation / embedding
-- XML document construction with external values
-- Email body construction with user content
-
-### 16. `privilege_boundary`
-Functions that transition between privilege levels — setuid, sandbox escape, entitlement-gated operations.
-Examples:
-- setuid/setgid/seteuid calls
-- Sandbox policy evaluation or escape
-- Entitlement verification before privileged operation
-- Capability acquisition or dropping
-- Switching between security contexts
-
-### 17. `resource_allocation`
-Allocating system resources (threads, file descriptors, network connections, semaphores) where the count or size is attacker-influenced — denial of service.
-Examples:
-- Thread/goroutine/task creation in loops controlled by external input
-- File descriptor or socket allocation without bounds
-- Semaphore/lock creation with attacker-controlled count
-- Timer/alarm registration in unbounded quantities
-
-### 18. `notification_broadcast`
-Broadcasting system-wide or cross-process notifications/signals that affect other components.
-Examples:
-- CFNotificationCenterPostNotification, NSNotificationCenter
-- Android broadcast intents
-- D-Bus signals, Windows messages
-- POSIX signals to other processes (kill/sigqueue)
-"""
-
-_BATCH_SYSTEM_PROMPT = f"""You are a security-focused code analyst. Your task is to determine whether each given function is a SECURITY-RELEVANT DATA SINK — an operation where attacker-controlled data reaching it could have security impact.
-
-{_SINK_CATEGORIES_DESCRIPTION}
-
-## CLASSIFICATION GUIDANCE
-
-### HIGH PRIORITY — classify as is_sink=true:
-- Functions that directly call OS/system APIs to modify state (write files, execute processes, set system time)
-- Functions that construct queries, commands, URLs, or paths from parameters
-- Functions that perform deserialization of complex objects
-- Functions that make authentication/authorization decisions
-- Functions that send data over network or IPC boundaries
-- Functions that allocate resources based on input-controlled sizes
-- Functions that use dynamic dispatch based on string parameters
-
-### LOW PRIORITY — classify as is_sink=false:
-- Pure computation functions (math, string formatting, data transformation)
-- Functions that only READ data without side effects
-- Internal state management with no external impact (updating a UI label, toggling a boolean flag)
-- Getter/accessor methods returning internal state
-- Logging calls where only static/constant strings are logged (no user-controlled content)
-- Factory/builder methods that construct internal objects from trusted parameters
-- Event registration/deregistration with no immediate side effect
-
-### KEY DISTINCTION:
-The critical question is: "If attacker-controlled data reaches this function, could it cause harm?"
-A function that writes to a file IS a sink (file content corruption, arbitrary file write).
-A function that reads a file is NOT a sink (it's a source, not a sink).
-Focus on WRITE/EXECUTE/MUTATE operations, not READ operations.
-
-## REQUIRED OUTPUT FORMAT
-
-You will be given multiple functions to analyze in a single request. Each function has a unique ID (uuid).
-
-You MUST respond with a JSON array containing one result object per function, in any order. Each object MUST have these exact fields:
-- `id` (string, required): The uuid of the function (copied exactly from the input)
-- `is_sink` (boolean, required): `true` if the function is a security-relevant sink, `false` otherwise
-- `reason` (string, required): A brief one-sentence explanation
-- `category` (string, required): One of the sink category identifiers listed above, or `"none"` if not a sink
-
-Wrap your response in a single ```json ... ``` code fence containing the array.
-
-### Example response for a batch of 3 functions:
-
-```json
-[
-  {{"id": "a1b2c3d4", "is_sink": true, "reason": "Calls settimeofday() with a value extracted from an IPC dictionary, modifying system-wide time.", "category": "system_state_modification"}},
-  {{"id": "e5f6g7h8", "is_sink": false, "reason": "Pure Kalman filter computation that updates internal state variables without any I/O.", "category": "none"}},
-  {{"id": "i9j0k1l2", "is_sink": true, "reason": "Constructs an SQL query by string interpolation with a user-provided search term.", "category": "query_construction"}}
-]
-```
-
-### IMPORTANT RULES:
-- You MUST return exactly ONE result for EACH function provided (match by `id`)
-- Your response MUST be a JSON array (not a single object)
-- Each element MUST have all four fields: `id`, `is_sink`, `reason`, `category`
-- The `id` field MUST match exactly one of the input function IDs
-- The `category` field MUST be one of the 18 defined categories or `"none"`
-- Do NOT skip any functions — provide a result for every single one
-"""
-
-_SINGLE_SYSTEM_PROMPT_PREFIX = f"""You are a security-focused code analyst. Your task is to determine whether a given function is a SECURITY-RELEVANT DATA SINK — an operation where attacker-controlled data reaching it could have security impact.
-
-{_SINK_CATEGORIES_DESCRIPTION}
-
-## CLASSIFICATION GUIDANCE
-
-### HIGH PRIORITY — classify as is_sink=true:
-- Functions that directly call OS/system APIs to modify state
-- Functions that construct queries, commands, URLs, or paths from parameters
-- Functions that perform deserialization of complex objects
-- Functions that make authentication/authorization decisions
-- Functions that send data over network or IPC boundaries
-- Functions that allocate resources based on input-controlled sizes
-- Functions that use dynamic dispatch based on string parameters
-
-### LOW PRIORITY — classify as is_sink=false:
-- Pure computation functions with no side effects
-- Functions that only READ data
-- Internal state management with no external impact
-- Getter/accessor methods
-- Logging with only static/constant strings
-- Factory/builder methods constructing from trusted parameters
-
-### KEY DISTINCTION:
-"If attacker-controlled data reaches this function, could it cause harm?"
-Focus on WRITE/EXECUTE/MUTATE operations, not READ operations.
-"""

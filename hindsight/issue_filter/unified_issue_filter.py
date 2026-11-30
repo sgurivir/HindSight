@@ -16,8 +16,11 @@ This ensures consistent filtering behavior across all analyzers.
 import os
 import sys
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import TYPE_CHECKING, List, Dict, Any, Optional
 from ..utils.log_util import get_logger
+
+if TYPE_CHECKING:
+    from ..llm import AsyncLLMClient, AsyncRateLimiter
 
 # Add the project root to Python path for imports
 project_root = Path(__file__).parent.parent.parent
@@ -45,7 +48,9 @@ class UnifiedIssueFilter:
                  file_content_provider=None,
                  directory_tree_util=None,
                  repo_path: Optional[str] = None,
-                 artifacts_dir: Optional[str] = None):
+                 artifacts_dir: Optional[str] = None,
+                 knowledge_store=None,
+                 knowledge_subject: str = "code"):
         """
         Initialize the unified issue filter.
 
@@ -60,6 +65,10 @@ class UnifiedIssueFilter:
             directory_tree_util: DirectoryTreeUtil instance for directory listing (optional)
             repo_path: Path to the repository (optional, for runTerminalCmd tool)
             artifacts_dir: Path to artifacts directory (optional, for code insights)
+            knowledge_store: Session `KnowledgeStore` passed through to the Level 3
+                response challenger so `lookup_knowledge`/`store_knowledge` work
+                against real data instead of being dropped (optional).
+            knowledge_subject: Subject the knowledge tools read/write under (default "code").
         """
         self.logger = get_logger(__name__)
         self.api_key = api_key
@@ -70,7 +79,9 @@ class UnifiedIssueFilter:
         self.directory_tree_util = directory_tree_util
         self.repo_path = repo_path
         self.artifacts_dir = artifacts_dir
-        
+        self.knowledge_store = knowledge_store
+        self.knowledge_subject = knowledge_subject
+
         # Track dropped issues counts for statistics
         self.level1_dropped_count = 0
         self.non_actionable_dropped_count = 0
@@ -104,7 +115,7 @@ class UnifiedIssueFilter:
                 else:
                     self.logger.warning("UnifiedIssueFilter: Level 2 (LLM) filtering not available")
             except Exception as e:
-                self.logger.error(f"Failed to initialize LLM filter: {e}")
+                self.logger.error(f"Failed to initialize LLM filter: {e}", exc_info=True)
                 self.logger.warning("UnifiedIssueFilter: Level 2 (LLM) filtering disabled due to error")
         else:
             if not enable_llm_filtering:
@@ -124,7 +135,9 @@ class UnifiedIssueFilter:
                     file_content_provider=file_content_provider,
                     directory_tree_util=directory_tree_util,
                     repo_path=repo_path,
-                    artifacts_dir=artifacts_dir
+                    artifacts_dir=artifacts_dir,
+                    knowledge_store=knowledge_store,
+                    knowledge_subject=knowledge_subject,
                 )
 
                 if self.response_challenger.is_available():
@@ -135,7 +148,7 @@ class UnifiedIssueFilter:
                 else:
                     self.logger.warning("UnifiedIssueFilter: Level 3 (Response Challenger) filtering not available")
             except Exception as e:
-                self.logger.error(f"Failed to initialize Response Challenger: {e}")
+                self.logger.error(f"Failed to initialize Response Challenger: {e}", exc_info=True)
                 self.logger.warning("UnifiedIssueFilter: Level 3 (Response Challenger) filtering disabled due to error")
         else:
             if not enable_llm_filtering:
@@ -228,13 +241,74 @@ class UnifiedIssueFilter:
         
         total_dropped = original_count - len(filtered_issues)
         self.logger.info(f"UnifiedIssueFilter: Filtering complete - dropped {total_dropped} total issues, {len(filtered_issues)} final issues")
-        
+
         return filtered_issues
-    
+
+    async def afilter_issues(
+        self,
+        issues: List[Dict[str, Any]],
+        function_context: Optional[str] = None,
+        *,
+        llm: "AsyncLLMClient",
+        rate_limiter: Optional["AsyncRateLimiter"] = None,
+        max_concurrency: int = 5,
+    ) -> List[Dict[str, Any]]:
+        """Async counterpart of `filter_issues`.
+
+        Runs Level 1 / 1.5 synchronously (pure in-memory filtering, no LLM
+        calls) and Level 2 / Level 3 on the caller's shared `AsyncLLMClient`
+        (the session's pooled client) via `LLMBasedFilter.afilter_issues` /
+        `LLMResponseChallenger.afilter_issues`, instead of `asyncio.to_thread`
+        wrapping the sync path's private `SyncStageRunner` clients.
+        """
+        if not issues:
+            return issues
+
+        original_count = len(issues)
+        self.logger.info(f"UnifiedIssueFilter: Starting multi-level filtering of {original_count} issues (async)")
+
+        self.level1_dropped_count = 0
+        self.non_actionable_dropped_count = 0
+        self.level2_dropped_count = 0
+        self.level3_dropped_count = 0
+
+        filtered_issues = self.category_filter.filter_issues(issues)
+        self.level1_dropped_count = original_count - len(filtered_issues)
+
+        if filtered_issues:
+            pre_count = len(filtered_issues)
+            filtered_issues = self.non_actionable_filter.filter_issues(filtered_issues)
+            self.non_actionable_dropped_count = pre_count - len(filtered_issues)
+
+        if self.llm_filter and self.llm_filter.is_available() and filtered_issues:
+            level1_count = len(filtered_issues)
+            filtered_issues = await self.llm_filter.afilter_issues(
+                filtered_issues, llm=llm, rate_limiter=rate_limiter, max_concurrency=max_concurrency
+            )
+            self.level2_dropped_count = level1_count - len(filtered_issues)
+
+        if self.response_challenger and self.response_challenger.is_available() and filtered_issues:
+            level2_count = len(filtered_issues)
+            filtered_issues = await self.response_challenger.afilter_issues(
+                filtered_issues,
+                function_context,
+                llm=llm,
+                rate_limiter=rate_limiter,
+                max_concurrency=max_concurrency,
+            )
+            self.level3_dropped_count = level2_count - len(filtered_issues)
+
+        total_dropped = original_count - len(filtered_issues)
+        self.logger.info(
+            f"UnifiedIssueFilter: Filtering complete (async) - dropped {total_dropped} total issues, "
+            f"{len(filtered_issues)} final issues"
+        )
+        return filtered_issues
+
     def get_filtering_stats(self) -> Dict[str, Any]:
         """
         Get statistics about the filtering system.
-        
+
         Returns:
             Dictionary with filtering statistics and configuration
         """
@@ -460,14 +534,13 @@ def main(results_directory: str, config_path: str, repo_directory: str, output_f
         return report_file
         
     except Exception as e:
-        logger.error(f"Error during reprocessing: {e}")
+        logger.error(f"Error during reprocessing: {e}", exc_info=True)
         raise
 
 
 if __name__ == "__main__":
     import argparse
-    import sys
-    
+
     parser = argparse.ArgumentParser(
         description="Reprocess code analysis results with unified issue filtering and generate HTML report",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -545,4 +618,4 @@ python -m hindsight.issue_filter.unified_issue_filter \\
         
     except Exception as e:
         print(f"\n❌ Error: {e}")
-        sys.exit(1)
+        raise

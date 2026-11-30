@@ -1,11 +1,22 @@
 """
 Domain-specific exception hierarchy for Hindsight.
 
-Reuses AnalyzerErrorCode from hindsight.core.errors for error classification;
-these exceptions carry contextual fields for structured error handling.
-"""
+This module holds the exception *classes* Hindsight raises and catches;
+`hindsight.core.errors` holds `AnalyzerErrorCode` (the stable, user-facing
+error codes) and `AnalysisResult` (a return-code-style result object for
+analyzer entry points). Code that wants to signal failure with a traceback
+and structured context raises an exception from here; code that wants to
+report a classified, serializable outcome (e.g. the final result of a CLI
+run) uses `AnalysisResult.error(code, ...)` from `core.errors`. Catch an
+exception from here and translate it into an `AnalyzerErrorCode` at the
+boundary (`main()` / API handler) rather than mixing the two styles deeper
+in the call stack.
 
-from typing import Optional
+LLM-stack errors (`hindsight.llm.errors.LLMError` and its subclasses) are
+raised by the async LLM client and subclass `HindsightError` so callers can
+catch `HindsightError` uniformly; their fields are specific to that stack
+and documented alongside the client in `llm/errors.py`.
+"""
 
 
 class HindsightError(Exception):
@@ -33,29 +44,32 @@ class InvalidConfigValueError(ConfigurationError):
         super().__init__(msg)
 
 
-class LLMError(HindsightError):
-    """LLM interaction errors."""
+class ValidationError(HindsightError):
+    """Base for schema/shape validation failures."""
 
 
-class LLMConnectionError(LLMError):
-    def __init__(self, url: str = ""):
-        self.url = url
-        super().__init__(f"Failed to connect to LLM endpoint: {url}" if url else "Failed to connect to LLM endpoint")
+class ToolArgumentValidationError(ValidationError):
+    """A tool call's arguments failed schema validation."""
 
-
-class LLMRateLimitError(LLMError):
-    def __init__(self, retry_after: Optional[float] = None):
-        self.retry_after = retry_after
-        msg = "LLM rate limit exceeded"
-        if retry_after is not None:
-            msg += f" (retry after {retry_after}s)"
+    def __init__(self, tool_name: str, reason: str = ""):
+        self.tool_name = tool_name
+        self.reason = reason
+        msg = f"Invalid arguments for tool '{tool_name}'"
+        if reason:
+            msg += f": {reason}"
         super().__init__(msg)
 
 
-class LLMResponseError(LLMError):
-    def __init__(self, status_code: int = 0):
-        self.status_code = status_code
-        super().__init__(f"LLM returned error status {status_code}" if status_code else "LLM returned an error response")
+class StageOutputValidationError(ValidationError):
+    """An LLM stage's final output failed schema validation."""
+
+    def __init__(self, stage_name: str = "", reason: str = ""):
+        self.stage_name = stage_name
+        self.reason = reason
+        msg = f"Invalid output for stage '{stage_name}'" if stage_name else "Invalid stage output"
+        if reason:
+            msg += f": {reason}"
+        super().__init__(msg)
 
 
 class FileSystemError(HindsightError):

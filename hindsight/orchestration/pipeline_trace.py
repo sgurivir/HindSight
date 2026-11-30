@@ -37,6 +37,8 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from hindsight.llm import (
     IterativeRunner,
+    bounded_gather,
+    coerce_outcome_value,
     stage_ta_trace_context,
     stage_tb_trace_analysis,
     stage_tc_trace_validator,
@@ -52,8 +54,7 @@ from .events import (
     RunStartedEvent,
 )
 from .session import AnalysisSession
-from .prior_knowledge import format_prior_knowledge_for_functions
-from .worker import bounded_gather
+from .prior_knowledge import aformat_prior_knowledge_for_functions
 
 logger = get_logger(__name__)
 
@@ -374,7 +375,7 @@ class TracePipeline:
         # Hydrate the system prompt with prior learnings about every frame in
         # the callstack. Janus-style: with the full callstack known upfront,
         # cache hits let the LLM skip file reads on intermediate frames.
-        prior_block = format_prior_knowledge_for_functions(
+        prior_block = await aformat_prior_knowledge_for_functions(
             self.session.knowledge_store,
             subject="trace",
             functions=_iter_trace_frame_identities(work),
@@ -397,7 +398,7 @@ class TracePipeline:
             token_callback=self._token_usage_relay(),
         )
 
-        if outcome.error or outcome.text is None:
+        if outcome.error or outcome.value is None:
             logger.warning(
                 f"[{work.trace_id}] Stage Ta failed "
                 f"(error={outcome.error}, iterations={outcome.iterations})"
@@ -405,7 +406,7 @@ class TracePipeline:
             return None
 
         try:
-            bundle = json.loads(outcome.text)
+            bundle = coerce_outcome_value(outcome.value)
         except json.JSONDecodeError as exc:
             logger.warning(f"[{work.trace_id}] Stage Ta JSON decode failed: {exc}")
             return None
@@ -454,7 +455,7 @@ class TracePipeline:
         # the callstack — same set Stage Ta was hydrated with. Cross-cutting
         # invariants (threading rules, lock ordering) live only in the KB and
         # would otherwise force Tb to re-issue `lookup_knowledge` to see them.
-        prior_block = format_prior_knowledge_for_functions(
+        prior_block = await aformat_prior_knowledge_for_functions(
             self.session.knowledge_store,
             subject="trace",
             functions=_iter_trace_frame_identities(work),
@@ -479,7 +480,7 @@ class TracePipeline:
             token_callback=self._token_usage_relay(),
         )
 
-        if outcome.error or outcome.text is None:
+        if outcome.error or outcome.value is None:
             logger.warning(
                 f"[{work.trace_id}] Stage Tb failed "
                 f"(error={outcome.error}, iterations={outcome.iterations})"
@@ -487,7 +488,7 @@ class TracePipeline:
             return None
 
         try:
-            issues = json.loads(outcome.text)
+            issues = coerce_outcome_value(outcome.value)
         except json.JSONDecodeError as exc:
             logger.warning(f"[{work.trace_id}] Stage Tb JSON decode failed: {exc}")
             return None
@@ -592,7 +593,7 @@ class TracePipeline:
             )
             return self._annotate_low_confidence(issue, f"Validator raised exception: {exc}")
 
-        if outcome.error or outcome.text is None:
+        if outcome.error or outcome.value is None:
             logger.warning(
                 f"[{work.trace_id}] Tc #{issue_index} ({function_name}) "
                 f"returned no parseable output (error={outcome.error}); keeping with low_confidence"
@@ -602,7 +603,7 @@ class TracePipeline:
             )
 
         try:
-            verdict = json.loads(outcome.text)
+            verdict = coerce_outcome_value(outcome.value)
         except json.JSONDecodeError as exc:
             logger.warning(
                 f"[{work.trace_id}] Tc #{issue_index} ({function_name}) "
@@ -701,14 +702,12 @@ class TracePipeline:
     @staticmethod
     def _load_prompt_file(filename: str) -> str:
         """Load a prompt markdown file from `hindsight/core/prompts/`."""
-        from pathlib import Path
+        from ..core.prompts.prompt_files import read_prompt_file
 
-        prompts_dir = Path(__file__).resolve().parent.parent / "core" / "prompts"
-        filepath = prompts_dir / filename
         try:
-            return filepath.read_text(encoding="utf-8")
+            return read_prompt_file(filename)
         except FileNotFoundError:
-            logger.error(f"Prompt file not found: {filepath}")
+            logger.error(f"Prompt file not found: {filename}")
             return ""
 
     def _token_usage_relay(self) -> Optional[Callable[[Any, int], None]]:

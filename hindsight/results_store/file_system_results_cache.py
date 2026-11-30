@@ -7,8 +7,6 @@ Concrete implementation of ResultsCache that uses local file system
 import os
 import json
 import threading
-import time
-from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 from .interface.prior_results_store_interface import ResultsCache
 from hindsight.utils.log_util import get_logger
@@ -41,110 +39,77 @@ class FileSystemResultsCache(ResultsCache):
         self._lock = threading.RLock()
         self.current_repo_name: Optional[str] = None
 
-    @contextmanager
-    def _timeout_context(self, timeout_seconds: float):
-        """Context manager for timeout handling using threading.Timer."""
-        timeout_occurred = threading.Event()
-
-        def timeout_handler():
-            timeout_occurred.set()
-
-        # Set up timeout using threading.Timer (thread-safe)
-        timer = threading.Timer(timeout_seconds, timeout_handler)
-        timer.start()
-
-        try:
-            yield timeout_occurred
-        finally:
-            # Clean up timer
-            timer.cancel()
-
     def has_result(self, file_name: str, function_name: str, checksum: str, timeout_seconds: float = 15.0) -> bool:
         """
-        Check if result exists with timeout.
+        Check if result exists.
 
         Args:
             file_name: Name of the file
             function_name: Name of the function
             checksum: Function checksum
-            timeout_seconds: Maximum time to wait for lookup
+            timeout_seconds: Unused; kept for `ResultsCache` interface compatibility.
 
         Returns:
-            True if result exists, False otherwise or on timeout
+            True if result exists, False otherwise
         """
         try:
-            with self._timeout_context(timeout_seconds) as timeout_occurred:
-                key = self._make_key(file_name, function_name, checksum)
-                with self._lock:
-                    # Check if timeout occurred during lock acquisition
-                    if timeout_occurred.is_set():
-                        logger.warning(f"Timeout checking result existence in file system store for {function_name}")
-                        return False
-
-                    exists = key in self._result_index
-                    logger.info(f"DEBUG: has_result lookup - file='{file_name}', func='{function_name}', checksum='{checksum[:8]}...', key='{key}', exists={exists}, index_size={len(self._result_index)}")
-                    if len(self._result_index) <= 5:
-                        logger.info(f"DEBUG: All index keys: {list(self._result_index.keys())}")
-                    else:
-                        logger.info(f"DEBUG: Sample index keys: {list(self._result_index.keys())[:5]}")
-                    return exists
+            key = self._make_key(file_name, function_name, checksum)
+            with self._lock:
+                exists = key in self._result_index
+                logger.debug(f"has_result lookup - file='{file_name}', func='{function_name}', checksum='{checksum[:8]}...', key='{key}', exists={exists}, index_size={len(self._result_index)}")
+                return exists
         except Exception as e:
             logger.warning(f"Error checking result existence: {e}")
             return False
 
     def get_existing_result(self, file_name: str, function_name: str, checksum: str, timeout_seconds: float = 15.0) -> Optional[Dict[str, Any]]:
         """
-        Load and return existing result with timeout.
+        Load and return existing result.
 
         Args:
             file_name: Name of the file
             function_name: Name of the function
             checksum: Function checksum
-            timeout_seconds: Maximum time to wait for lookup
+            timeout_seconds: Unused; kept for `ResultsCache` interface compatibility.
 
         Returns:
-            Existing result or None if not found or on timeout
+            Existing result or None if not found
         """
         try:
-            with self._timeout_context(timeout_seconds) as timeout_occurred:
-                key = self._make_key(file_name, function_name, checksum)
-                with self._lock:
-                    # Check if timeout occurred during lock acquisition
-                    if timeout_occurred.is_set():
-                        logger.warning(f"Timeout loading result from file system store for {function_name}")
-                        return None
+            key = self._make_key(file_name, function_name, checksum)
+            with self._lock:
+                if key not in self._result_index:
+                    return None
+                file_path = self._result_index[key]
 
-                    if key in self._result_index:
-                        file_path = self._result_index[key]
-                        try:
-                            with open(file_path, 'r', encoding='utf-8') as f:
-                                result_data = json.load(f)
+            try:
+                with open(file_path, 'r', encoding='utf-8') as f:
+                    result_data = json.load(f)
 
-                            # Use centralized schema to normalize and validate the result
-                            normalized_result = CodeAnalysisResultValidator.normalize_result(
-                                result_data,
-                                file_path=file_name,
-                                function=function_name,
-                                checksum=checksum
-                            )
+                # Use centralized schema to normalize and validate the result
+                normalized_result = CodeAnalysisResultValidator.normalize_result(
+                    result_data,
+                    file_path=file_name,
+                    function=function_name,
+                    checksum=checksum
+                )
 
-                            # Validate the result
-                            validation_errors = normalized_result.validate()
-                            if validation_errors:
-                                logger.warning(f"File system result validation failed for {function_name}: {validation_errors}")
-                                return None
+                # Validate the result
+                validation_errors = normalized_result.validate()
+                if validation_errors:
+                    logger.warning(f"File system result validation failed for {function_name}: {validation_errors}")
+                    return None
 
-                            # Return the standardized dictionary format
-                            logger.debug(f"Retrieved and validated existing result for {function_name} from file system")
-                            return normalized_result.to_dict()
+                # Return the standardized dictionary format
+                logger.debug(f"Retrieved and validated existing result for {function_name} from file system")
+                return normalized_result.to_dict()
 
-                        except Exception as e:
-                            logger.warning(f"Failed to load or normalize file system result for {function_name}: {e}")
-                            return None
+            except Exception as e:
+                logger.warning(f"Failed to load or normalize file system result for {function_name}: {e}")
+                return None
         except Exception as e:
             logger.warning(f"Error loading existing result: {e}")
-
-        return None
+            return None
 
     def initialize_for_repo(self, repo_name: str) -> None:
         """

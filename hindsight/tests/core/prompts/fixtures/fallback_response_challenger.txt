@@ -1,0 +1,9 @@
+CRITICAL: Your previous response did not contain a valid verdict.
+
+Respond with ONLY a JSON OBJECT with a boolean `result` and a string `reason`. `result: true` → filter out (false positive). `result: false` → keep the issue.
+
+```json
+{ "result": true, "reason": "string — brief justification" }
+```
+
+Your response MUST start with `{` and end with `}`. Return JSON ONLY.

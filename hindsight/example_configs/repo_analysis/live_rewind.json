@@ -1,0 +1,46 @@
+{
+    "project_name": "Live Rewind",
+    "description": "Live Rewind feature of the Conversation Intelligence / MindPalace project (~/src/conversationintelligence): audio capture and Opus segmentation in the daemon, live transcription session and XPC transcript channel in the framework, and the alert/carousel presentation surfaces on iOS and watchOS",
+
+    "api_end_point": "https://floodgate.g.apple.com/api/openai/v1/chat/completions",
+    "model": "anthropic.claude-opus-4-7",
+    "llm_provider_type": "aws_bedrock",
+    "credentials": "",
+
+    "exclude_directories": [
+        ".git",
+        ".claude",
+        "AppIcon.icon",
+        "ConversationIntelligence.xcodeproj",
+        "DiagnosticExtension",
+        "Docs",
+        "Profiles",
+        "Scripts",
+        "Testing",
+        "Tools",
+        "Widget",
+        "build",
+        "conversationtool",
+        "Config",
+        "Supporting Files",
+        "TapToRadar",
+        "Test",
+        "Tests"
+    ],
+    "include_directories": [
+        "Common",
+        "Daemon",
+        "Framework",
+        "MindPalaceCarouselPlugin",
+        "Phone",
+        "Watch",
+        "WidgetHost"
+    ],
+    "exclude_files": [],
+
+    "min_function_body_length": 7,
+
+    "user_prompts": [
+        "Focus on the Live Rewind feature: the daemon-side LiveRewindSession and audio pipeline (AudioBufferManager, Opus segmentation, TranscriptionProcessor), the framework-side transcription session and XPC transcript channel, and the iOS/watchOS presentation surfaces (LiveRewind alert, carousel controller, transitioning UI). Pay particular attention to actor isolation and Swift concurrency correctness, XPC connection lifetime and error handling, audio buffer ownership and cleanup, and feature-flag / eligibility gating."
+    ]
+}

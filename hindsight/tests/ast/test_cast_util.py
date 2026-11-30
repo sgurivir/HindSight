@@ -1362,5 +1362,41 @@ typedef void (^CompletionBlock)(BOOL success);
             f"MyViewControllerDelegate @protocol not detected by parallel worker. Found types: {list(registry.keys())}"
 
 
+class TestExtractConstantsFromCursorOptimizedExceptHandling:
+    """Phase 8.9: the bare `except:` around cursor.get_tokens() was narrowed
+    to the libclang-raised exception types (ValueError/TypeError/
+    AttributeError/ctypes.ArgumentError) so `KeyboardInterrupt` during the
+    longest analysis stage is no longer swallowed."""
+
+    class _FakeCursor:
+        def __init__(self, kind, get_tokens_raises=None, referenced=None):
+            self.kind = kind
+            self.referenced = referenced
+            self._get_tokens_raises = get_tokens_raises
+
+        def get_tokens(self):
+            if self._get_tokens_raises is not None:
+                raise self._get_tokens_raises
+            return iter([])
+
+    def test_expected_libclang_error_is_swallowed(self):
+        from clang import cindex
+
+        cursor = self._FakeCursor(
+            cindex.CursorKind.UNEXPOSED_EXPR, get_tokens_raises=ValueError("bad token access")
+        )
+        result = CASTUtil._extract_constants_from_cursor_optimized(cursor, {"FOO": 1})
+        assert result == {}
+
+    def test_keyboard_interrupt_is_not_swallowed(self):
+        from clang import cindex
+
+        cursor = self._FakeCursor(
+            cindex.CursorKind.UNEXPOSED_EXPR, get_tokens_raises=KeyboardInterrupt()
+        )
+        with pytest.raises(KeyboardInterrupt):
+            CASTUtil._extract_constants_from_cursor_optimized(cursor, {"FOO": 1})
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -1,0 +1,15 @@
+{
+  "extracted": {
+    "primary_function": {
+      "name": "parseConfig",
+      "file_path": "src/Config.swift",
+      "source": "func parseConfig() {}"
+    },
+    "callees": [{"name": "trim"}],
+    "callers": [],
+    "data_types": [],
+    "constants_and_globals": [],
+    "collection_notes": ["no external dependencies"]
+  },
+  "valid": true
+}

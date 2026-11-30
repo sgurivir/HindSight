@@ -1,0 +1,15 @@
+{
+  "extracted": {
+    "primary_function": {
+      "name": "evict",
+      "file_path": "src/Cache.swift",
+      "source": "func evict() {}"
+    },
+    "callees": [],
+    "callers": [],
+    "data_types": [],
+    "constants_and_globals": [],
+    "collection_notes": []
+  },
+  "valid": true
+}

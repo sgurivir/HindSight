@@ -25,6 +25,9 @@ sys.path.insert(0, str(project_root))
 from hindsight.utils.file_content_provider import FileContentProvider
 from hindsight.core.lang_util.all_supported_extensions import ALL_SUPPORTED_EXTENSIONS
 
+# Deadline for the git diff subprocess call below.
+DEFAULT_GIT_TIMEOUT_SECONDS = 120
+
 
 def filter_diff_by_supported_extensions(diff_content: str) -> str:
     """
@@ -109,7 +112,8 @@ class DiffContextExpander:
                 cwd=repo_path,
                 capture_output=True,
                 text=True,
-                check=True
+                check=True,
+                timeout=DEFAULT_GIT_TIMEOUT_SECONDS,
             )
             
             # Filter diff content to only include files with supported extensions

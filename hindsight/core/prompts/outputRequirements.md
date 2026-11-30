@@ -1,27 +1,26 @@
-## Output Requirements
+## Output requirements
 
-**IMPORTANT**: Respond ONLY with valid JSON. No additional text, explanations, or markdown formatting.
+Respond only with valid JSON. Do not add other text, an explanation, or markdown formatting.
 
-Return an array of issue objects following this exact MANDATORY JSON OUTPUT schema:
+Return an array of issue objects. Match this schema exactly:
 
 ```json
 {output_schema}
 ```
 
-**RESPONSE RULES**:
-- Return empty array `[]` if no issues found
-- All fields are required and must be strings
-- Use double quotes for all strings
-- NO explanatory text, reasoning, or markdown - ONLY JSON
-- Multiple issues must be separate objects in the array
-- Keep descriptions concise but informative
-- Solutions should be actionable and specific
-- **MUST RULE - Line Number Format**: The "lines" field should contain ONLY line numbers or line ranges (e.g., "45" or "45-48"), NEVER actual lines of code
-- **Line numbers must match the numbered content provided - do not guess or approximate**
+### Response rules
 
-**CRITICAL OUTPUT REQUIREMENT**:
-YOU MUST RESPOND WITH ONLY VALID JSON - NO OTHER TEXT ALLOWED
+- Return an empty array `[]` when you find no issues.
+- Make every field a required string.
+- Use double quotes for every string.
+- Do not add explanatory text, reasoning, or markdown. Return only JSON.
+- Put each issue in a separate object in the array.
+- Keep each description concise and informative.
+- Write `issue` as one sentence. Write `description` as 3 to 5 short sentences. Write `suggestion` as 2 to 4 short sentences.
+- Write one idea in each sentence. A reader who has never opened the file must be able to follow it.
+- Explain a term of art the first time you use it, in three or four words.
+- Make the `suggestion` actionable and specific. Say what the fix costs or what it could break.
+- Put only line numbers or line ranges in the `lines` field, for example "45" or "45-48". Do not put a line of code in this field.
+- Match each line number to the numbered content you received. Do not guess or approximate a line number.
 
-**ABSOLUTE REQUIREMENT**: Your response must start with `[` and end with `]`. No explanatory text, no reasoning, no markdown, no code blocks, no analysis description - ONLY the JSON array.
-
-**FORBIDDEN**: Any text before or after the JSON array will cause system failure.
+Do not add text before or after the JSON array. Text before or after the array causes a system failure. Your response must start with `[` and end with `]`.

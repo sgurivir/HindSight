@@ -53,7 +53,6 @@ SINK_ANALYSIS_TOKEN_BUDGET_RATIO = 0.5  # Use at most 50% of context window for 
 SINK_ANALYSIS_CHARS_PER_TOKEN = 4  # Approximate chars per token for budget estimation
 
 # Diff analyzer constants (async worker pool)
-DIFF_ANALYZER_DEFAULT_WORKERS = 3  # Default parallel workers for diff analysis
 DIFF_ANALYZER_RATE_LIMIT = LLM_PROVIDER_RATE_LIMIT  # Legacy alias
 DIFF_ANALYZER_RATE_WINDOW_SECONDS = LLM_PROVIDER_RATE_WINDOW_SECONDS  # Legacy alias
 
@@ -61,6 +60,12 @@ DIFF_ANALYZER_RATE_WINDOW_SECONDS = LLM_PROVIDER_RATE_WINDOW_SECONDS  # Legacy a
 TRACE_ANALYZER_DEFAULT_WORKERS = 3  # Default parallel workers for trace analysis
 TRACE_ANALYZER_RATE_LIMIT = LLM_PROVIDER_RATE_LIMIT  # Legacy alias
 TRACE_ANALYZER_RATE_WINDOW_SECONDS = LLM_PROVIDER_RATE_WINDOW_SECONDS  # Legacy alias
+
+# Spindump analysis constants
+SPINDUMP_ANALYZER_DEFAULT_WORKERS = 2  # Default parallel workers for spindump analysis
+SPINDUMP_ANALYZER_DEFAULT_THREADS = 50  # Default number of threads analyzed per run
+SPINDUMP_ANALYZER_RATE_LIMIT = LLM_PROVIDER_RATE_LIMIT  # Legacy alias
+SPINDUMP_ANALYZER_RATE_WINDOW_SECONDS = LLM_PROVIDER_RATE_WINDOW_SECONDS  # Legacy alias
 
 # Path discovery constants
 PATH_DISCOVERY_MAX_DEPTH = 10  # Maximum hops from source to sink
@@ -71,7 +76,9 @@ PATH_DISCOVERY_MAX_TOTAL_PATHS = 5000  # Hard cap on total candidate paths
 FLOW_VULN_RATE_LIMIT = 40  # Maximum LLM requests per minute
 FLOW_VULN_DEFAULT_WORKERS = 3  # Default parallel workers
 FLOW_VULN_MAX_TOOL_ITERATIONS = 15  # Max tool iterations per flow analysis
-FLOW_VULN_MAX_FLOWS_TO_ANALYZE = 200  # Hard cap on flows to analyze (prioritize shorter paths)
+FLOW_VULN_MAX_FLOWS_TO_ANALYZE = 200  # Hard cap on flows to analyze (prioritized by sink severity, then path length)
+FLOW_VULN_MIN_REPORT_CONFIDENCE = 0.4  # Findings below this confidence are dropped
+FLOW_VULN_CONFIRMED_CONFIDENCE = 0.7  # Findings below this confidence are flagged needs_review
 
 # AST generation constants
 AST_GENERATION_TIMEOUT_SECS = 3600  # Timeout for AST generation subprocess (1 hour)
@@ -159,18 +166,14 @@ DEFAULT_ISSUE_FILTERING_MODEL = ""
 DEFAULT_RESPONSE_CHALLENGE_MODEL = ""
 
 # Model identifiers
+MODEL_CLAUDE_OPUS_5_5 = "anthropic.claude-opus-5-5"
+MODEL_CLAUDE_SONNET_5_5 = "anthropic.claude-sonnet-5-5"
 MODEL_CLAUDE_OPUS_4_7 = "anthropic.claude-opus-4-7"
 MODEL_CLAUDE_OPUS_4_5 = "anthropic.claude-opus-4-5-20251101-v1:0"
 MODEL_CLAUDE_SONNET_4_5 = "anthropic.claude-sonnet-4-5-20250929-v1:0"
-MODEL_CLAUDE_SONNET_3_5_V2 = "anthropic.claude-3-5-sonnet-20241022-v2:0"
-MODEL_CLAUDE_SONNET_3_5 = "anthropic.claude-3-5-sonnet-20240620-v1:0"
-MODEL_CLAUDE_HAIKU_3_5 = "anthropic.claude-3-5-haiku-20241022-v1:0"
-MODEL_CLAUDE_OPUS_3 = "anthropic.claude-3-opus-20240229-v1:0"
-MODEL_CLAUDE_SONNET_3 = "anthropic.claude-3-sonnet-20240229-v1:0"
-MODEL_CLAUDE_HAIKU_3 = "anthropic.claude-3-haiku-20240307-v1:0"
 
 # Data flow analyzer defaults
-DATA_FLOW_ANALYZER_MODEL = MODEL_CLAUDE_OPUS_4_7
+DATA_FLOW_ANALYZER_MODEL = MODEL_CLAUDE_OPUS_5_5
 DATA_FLOW_ANALYZER_MAX_TOKENS = 84_000
 
 
@@ -183,35 +186,25 @@ class ModelLimits:
     """
 
     _CONTEXT_WINDOWS = {
+        # Claude 5.5 family — 1M context
+        MODEL_CLAUDE_OPUS_5_5: 1_000_000,
+        MODEL_CLAUDE_SONNET_5_5: 1_000_000,
         # Claude 4.7 family — 1M context
         MODEL_CLAUDE_OPUS_4_7: 1_000_000,
         # Claude 4.5 family — 1M context
         MODEL_CLAUDE_OPUS_4_5: 1_000_000,
         MODEL_CLAUDE_SONNET_4_5: 1_000_000,
-        # Claude 3.5 family — 200K context
-        MODEL_CLAUDE_SONNET_3_5_V2: 200_000,
-        MODEL_CLAUDE_SONNET_3_5: 200_000,
-        MODEL_CLAUDE_HAIKU_3_5: 200_000,
-        # Claude 3 family — 200K context
-        MODEL_CLAUDE_OPUS_3: 200_000,
-        MODEL_CLAUDE_SONNET_3: 200_000,
-        MODEL_CLAUDE_HAIKU_3: 200_000,
     }
 
     _MAX_OUTPUT_TOKENS = {
+        # Claude 5.5 family
+        MODEL_CLAUDE_OPUS_5_5: 128_000,
+        MODEL_CLAUDE_SONNET_5_5: 128_000,
         # Claude 4.7 family
         MODEL_CLAUDE_OPUS_4_7: 128_000,
         # Claude 4.5 family
         MODEL_CLAUDE_OPUS_4_5: 128_000,
         MODEL_CLAUDE_SONNET_4_5: 128_000,
-        # Claude 3.5 family
-        MODEL_CLAUDE_SONNET_3_5_V2: 8_192,
-        MODEL_CLAUDE_SONNET_3_5: 8_192,
-        MODEL_CLAUDE_HAIKU_3_5: 8_192,
-        # Claude 3 family
-        MODEL_CLAUDE_OPUS_3: 4_096,
-        MODEL_CLAUDE_SONNET_3: 4_096,
-        MODEL_CLAUDE_HAIKU_3: 4_096,
     }
 
     # Keyword-based fallback mapping for partial model string matching
@@ -219,18 +212,12 @@ class ModelLimits:
         "opus-4": 1_000_000,
         "sonnet-4": 1_000_000,
         "claude-4": 1_000_000,
-        "opus-3": 200_000,
-        "sonnet-3": 200_000,
-        "haiku-3": 200_000,
     }
 
     _FAMILY_MAX_OUTPUT_TOKENS = {
         "opus-4": 128_000,
         "sonnet-4": 128_000,
         "claude-4": 128_000,
-        "opus-3": 4_096,
-        "sonnet-3": 4_096,
-        "haiku-3": 4_096,
     }
 
     DEFAULT_CONTEXT_WINDOW = 200_000
@@ -285,3 +272,17 @@ class ModelLimits:
 DEFAULT_EXCLUDE_DIRECTORY_NAMES = [
     "Tests", "Test", "bin", "third_party", "protobuf", "protobufs", ".git", "docs"
 ]
+
+# Internal flow analysis (data_flow_analyzer --check-data-flows)
+INTERNAL_FLOW_RATE_LIMIT = LLM_PROVIDER_RATE_LIMIT  # Maximum LLM requests per rate window
+INTERNAL_FLOW_DEFAULT_WORKERS = 3  # Default parallel workers for the LLM phases
+INTERNAL_FLOW_MAX_TOOL_ITERATIONS = 15  # Max tool iterations per LLM conversation
+INTERNAL_FLOW_MAX_DATA_ITEMS = 200  # Data items checked (prioritized by score)
+INTERNAL_FLOW_MAX_FUNCTIONS = 400  # Functions summarized into contracts
+INTERNAL_FLOW_MAX_WORK_UNITS = 300  # Logic-check units of work (pair, data item, hop) per run
+INTERNAL_FLOW_BATCH_SIZE = 20  # Units of work per batch; issues are written after each batch
+INTERNAL_FLOW_HOP_UNIT_SHARE = 0.25  # Share of the work-unit budget reserved for hop units
+INTERNAL_FLOW_PATH_MAX_DEPTH = 4  # Max call hops searched between a writer and a reader
+INTERNAL_FLOW_RETRY_BACKOFF_SECONDS = 60  # Wait before retrying failed LLM work items
+INTERNAL_FLOW_MIN_REPORT_CONFIDENCE = 0.4  # Findings below this confidence are dropped
+INTERNAL_FLOW_CONFIRMED_CONFIDENCE = 0.7  # Findings below this confidence are flagged needs_review

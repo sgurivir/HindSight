@@ -1366,7 +1366,7 @@ def _process_single_file_for_constants_usage(args: Tuple) -> Dict[str, Any]:
                             enum_value = current.enum_value
                             if isinstance(enum_value, (int, float)):
                                 file_constants_registry[constant_name] = enum_value
-                        except:
+                        except (ValueError, TypeError, AttributeError, cindex.ArgumentError):
                             pass
                 
                 try:
@@ -1401,7 +1401,7 @@ def _process_single_file_for_constants_usage(args: Tuple) -> Dict[str, Any]:
                                 if token_spelling and token_spelling.isidentifier():
                                     if token_spelling in file_constants_registry:
                                         constants[token_spelling] = file_constants_registry[token_spelling]
-                    except:
+                    except (ValueError, TypeError, AttributeError, cindex.ArgumentError):
                         pass
             except TimeoutError:
                 raise
@@ -2971,7 +2971,7 @@ class CASTUtil:
                     # Also check if the variable is at file scope (global)
                     elif cursor.semantic_parent and cursor.semantic_parent.kind == cindex.CursorKind.TRANSLATION_UNIT:
                         is_static = True
-                except:
+                except (ValueError, TypeError, AttributeError, cindex.ArgumentError):
                     # Fallback: assume file-scope variables are static
                     if cursor.semantic_parent and cursor.semantic_parent.kind == cindex.CursorKind.TRANSLATION_UNIT:
                         is_static = True
@@ -3594,7 +3594,7 @@ class CASTUtil:
                                     enum_value = cursor.enum_value
                                     if isinstance(enum_value, (int, float)):
                                         constant_value = enum_value
-                                except:
+                                except (ValueError, TypeError, AttributeError, cindex.ArgumentError):
                                     pass
                                 
                                 start, end = cursor.extent.start, cursor.extent.end
@@ -4751,7 +4751,7 @@ class CASTUtil:
                                 enum_value = current.enum_value
                                 if isinstance(enum_value, (int, float)):
                                     registry[constant_name] = enum_value
-                            except:
+                            except (ValueError, TypeError, AttributeError, cindex.ArgumentError):
                                 pass
                     
                     # Add children to stack
@@ -4809,7 +4809,7 @@ class CASTUtil:
                         if token_spelling and token_spelling.isidentifier():
                             if token_spelling in file_constants_registry:
                                 constants[token_spelling] = file_constants_registry[token_spelling]
-                except:
+                except (ValueError, TypeError, AttributeError, cindex.ArgumentError):
                     pass
                     
         except Exception:
@@ -4982,7 +4982,7 @@ class CASTUtil:
                                 enum_value = ref.enum_value
                                 if isinstance(enum_value, (int, float)):
                                     constants[ref.spelling] = enum_value
-                            except:
+                            except (ValueError, TypeError, AttributeError, cindex.ArgumentError):
                                 pass
 
                     # Handle UNEXPOSED_EXPR nodes that might contain constant references
@@ -4997,7 +4997,7 @@ class CASTUtil:
                                     value = find_constant_definition_in_tu(token_spelling)
                                     if value is not None:
                                         constants[token_spelling] = value
-                        except:
+                        except (ValueError, TypeError, AttributeError, cindex.ArgumentError):
                             pass
 
                     # Check for macro references (preprocessor constants)

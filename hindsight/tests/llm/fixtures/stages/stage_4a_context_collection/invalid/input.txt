@@ -1,0 +1,3 @@
+I wasn't able to build a context bundle for this function; here is what I found instead:
+
+{"note": "no source available", "attempted_paths": ["src/Missing.swift"]}

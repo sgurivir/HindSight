@@ -10,19 +10,24 @@ are legitimate bugs/optimizations worth pursuing.
 import os
 import sys
 import json
+import dataclasses
 from datetime import datetime
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, TYPE_CHECKING
 from ..core.constants import DEFAULT_LLM_API_END_POINT, RESPONSE_CHALLENGER_MAX_ITERATIONS, DEFAULT_LLM_MODEL, DEFAULT_MAX_TOKENS
 from ..utils.log_util import get_logger
 from ..utils.output_directory_provider import get_output_directory_provider
 
-_PROMPTS_DIR = Path(__file__).parent.parent / "core" / "prompts"
+if TYPE_CHECKING:
+    from ..core.knowledge import KnowledgeStore
+    from ..llm import AsyncLLMClient, AsyncRateLimiter
 
 
 def _load_prompt_template(filename: str) -> Optional[str]:
+    from ..core.prompts.prompt_files import read_prompt_file
+
     try:
-        return (_PROMPTS_DIR / filename).read_text(encoding='utf-8')
+        return read_prompt_file(filename)
     except Exception:
         return None
 
@@ -39,7 +44,7 @@ class LLMResponseChallenger:
     It acts as a senior software engineer reviewing the code to determine if issues are worth pursuing.
     """
     
-    def __init__(self, api_key: str, config: dict, dropped_issues_dir: Optional[str] = None, capture_evidence: bool = False, file_content_provider=None, directory_tree_util=None, repo_path: Optional[str] = None, artifacts_dir: Optional[str] = None):
+    def __init__(self, api_key: str, config: dict, dropped_issues_dir: Optional[str] = None, capture_evidence: bool = False, file_content_provider=None, directory_tree_util=None, repo_path: Optional[str] = None, artifacts_dir: Optional[str] = None, knowledge_store: Optional["KnowledgeStore"] = None, knowledge_subject: str = "code"):
         """
         Initialize the LLM Response Challenger.
 
@@ -52,6 +57,11 @@ class LLMResponseChallenger:
             directory_tree_util: DirectoryTreeUtil instance for directory listing (optional)
             repo_path: Path to the repository (optional, for runTerminalCmd tool)
             artifacts_dir: Path to artifacts directory (optional, for code insights)
+            knowledge_store: Session `KnowledgeStore` to back `lookup_knowledge`/`store_knowledge`
+                (optional). When `None`, those two tools are removed from the stage's
+                `supported_tools` and from the advertised tool list in the prompt instead of
+                being offered as stubs that always answer "unavailable".
+            knowledge_subject: Subject the knowledge tools read/write under (default "code").
         """
         self.logger = get_logger(__name__)
         self.api_key = api_key
@@ -62,6 +72,8 @@ class LLMResponseChallenger:
         self.directory_tree_util = directory_tree_util
         self.repo_path = repo_path
         self.artifacts_dir = artifacts_dir
+        self.knowledge_store = knowledge_store
+        self.knowledge_subject = knowledge_subject
         self.trace_context = None  # Store trace context for dropped issues
         
         # Set up dropped issues directory
@@ -92,7 +104,7 @@ class LLMResponseChallenger:
                 os.makedirs(self.dropped_issues_dir, exist_ok=True)
                 self.logger.info(f"Level 3 dropped issues directory created: {self.dropped_issues_dir}")
             except Exception as e:
-                self.logger.error(f"Failed to create Level 3 dropped issues directory: {e}")
+                self.logger.error(f"Failed to create Level 3 dropped issues directory: {e}", exc_info=True)
                 self.dropped_issues_dir = None
         else:
             # Auto-create directory using output provider
@@ -103,7 +115,7 @@ class LLMResponseChallenger:
                 os.makedirs(self.dropped_issues_dir, exist_ok=True)
                 self.logger.info(f"Level 3 dropped issues directory created: {self.dropped_issues_dir}")
             except Exception as e:
-                self.logger.error(f"Failed to create Level 3 dropped issues directory: {e}")
+                self.logger.error(f"Failed to create Level 3 dropped issues directory: {e}", exc_info=True)
                 self.dropped_issues_dir = None
     
     def _save_dropped_issue(self, issue: Dict[str, Any], reason: str) -> None:
@@ -164,7 +176,7 @@ class LLMResponseChallenger:
             self.logger.debug(f"Level 3 dropped issue saved to: {filepath}")
             
         except Exception as e:
-            self.logger.error(f"Failed to save Level 3 dropped issue: {e}")
+            self.logger.error(f"Failed to save Level 3 dropped issue: {e}", exc_info=True)
     
     def set_trace_context(self, trace_context: Optional[Dict[str, Any]]) -> None:
         """
@@ -302,128 +314,66 @@ class LLMResponseChallenger:
             self.logger.info(f"Setup response challenger prompts directory: {response_challenger_prompts_dir}")
             return response_challenger_prompts_dir
         except Exception as e:
-            self.logger.error(f"Failed to setup response challenger prompts directory: {e}")
+            self.logger.error(f"Failed to setup response challenger prompts directory: {e}", exc_info=True)
             return None
     
-    def _llm_challenge_issues(self, issues: List[Dict[str, Any]], function_context: Optional[str] = None, trace_context: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
-        """
-        Real LLM-based challenging using structured tools like the main code analyzer.
-
-        Uses the new async stack (`SyncStageRunner` + `stage_response_challenger`)
-        from a sync entry point — spins up a short-lived `AsyncLLMClient` for the
-        duration of the batch, then closes it.
-
-        Args:
-            issues: List of issue dictionaries
-            function_context: Optional original function code context for better analysis
-            trace_context: Optional trace context for trace analysis
-        """
-        from ..llm import (
-            SyncStageRunner,
-            make_client_config_from_dict,
-            stage_response_challenger,
-        )
+    def _build_challenge_tools(self):
+        """Build the tool registry and advertised tool-name list for Level 3
+        challenging (used by both the sync and async paths). Returns
+        `(tools, supported_tools)`; `tools` is `None` when no
+        `file_content_provider` was configured or the registry failed to
+        build, in which case `supported_tools` is an empty list."""
         from ..llm.tools import ToolContext, build_default_registry
 
-        original_count = len(issues)
-        self.logger.info(f"LLMResponseChallenger: Starting Level 3 challenging of {original_count} issues")
+        if not self.file_content_provider:
+            return None, []
 
-        # Load the response challenger prompt.
-        prompt_path = Path(__file__).parent.parent / "core" / "prompts" / "responseChallenger.md"
         try:
-            with open(prompt_path, 'r', encoding='utf-8') as f:
-                system_prompt = f.read()
-        except Exception as e:
-            self.logger.error(f"Failed to load response challenger prompt: {e}")
-            return self._dummy_challenge_issues(issues)
-
-        # Build the sync LLM client.
-        try:
-            client_config = make_client_config_from_dict(
-                api_key=self.api_key,
-                config=self.config,
-                default_api_url=DEFAULT_LLM_API_END_POINT,
-                default_model=DEFAULT_LLM_MODEL,
-                default_max_tokens=DEFAULT_MAX_TOKENS,
+            repo_path = (
+                self.repo_path
+                or self.config.get('repo_path', '')
+                or self.config.get('path_to_repo', '')
             )
-            runner = SyncStageRunner(client_config)
-            self.logger.info("Initialized SyncStageRunner for Level 3 challenging")
-        except Exception as e:
-            self.logger.error(f"Failed to initialize SyncStageRunner: {e}")
-            return self._dummy_challenge_issues(issues)
+            if not repo_path and self.file_content_provider:
+                if hasattr(self.file_content_provider, 'repo_path'):
+                    repo_path = self.file_content_provider.repo_path or ''
+                elif hasattr(self.file_content_provider, 'get_repo_path'):
+                    try:
+                        repo_path = self.file_content_provider.get_repo_path() or ''
+                    except Exception:
+                        pass
 
-        # Build the stage first so the advertised tool list in the prompt
-        # mirrors the stage spec's `supported_tools` — the only set the
-        # registry will actually permit at execute time. Hardcoding a
-        # separate list here is what previously caused the LLM to call
-        # tools the registry then rejected.
-        stage = stage_response_challenger(
-            system_prompt, max_iterations=RESPONSE_CHALLENGER_MAX_ITERATIONS
-        )
+            artifacts_dir = self.artifacts_dir
+            if not artifacts_dir:
+                output_provider = get_output_directory_provider()
+                artifacts_dir = f"{output_provider.get_repo_artifacts_dir()}/code_insights"
 
-        # Build the tool registry. The advertised list shown in each
-        # user prompt is derived from the stage spec.
-        tools = None
-        supported_tools: List[str] = []
-        if self.file_content_provider:
-            try:
-                repo_path = (
-                    self.repo_path
-                    or self.config.get('repo_path', '')
-                    or self.config.get('path_to_repo', '')
-                )
-                if not repo_path and self.file_content_provider:
-                    if hasattr(self.file_content_provider, 'repo_path'):
-                        repo_path = self.file_content_provider.repo_path or ''
-                    elif hasattr(self.file_content_provider, 'get_repo_path'):
-                        try:
-                            repo_path = self.file_content_provider.get_repo_path() or ''
-                        except Exception:
-                            pass
-
-                artifacts_dir = self.artifacts_dir
-                if not artifacts_dir:
-                    output_provider = get_output_directory_provider()
-                    artifacts_dir = f"{output_provider.get_repo_artifacts_dir()}/code_insights"
-
-                tool_ctx = ToolContext(
-                    repo_path=repo_path or '',
-                    file_content_provider=self.file_content_provider,
-                    artifacts_dir=artifacts_dir,
-                    directory_tree_util=self.directory_tree_util,
-                    ignore_dirs=set(self.config.get('exclude_directories', [])),
-                )
-                tools = build_default_registry(tool_ctx)
-                supported_tools = sorted(stage.supported_tools)
-                self.logger.info(
-                    f"Tool registry initialized with {len(supported_tools)} tools for Level 3 challenging"
-                )
-            except Exception as e:
-                self.logger.warning(f"Failed to initialize tool registry: {e}")
-                self.logger.warning("Level 3 challenging will proceed without file reading tools")
-                tools = None
-                supported_tools = []
-
-        # Build user prompts for all issues up front so the httpx pool is
-        # amortized across the batch.
-        user_prompts: List[str] = []
-        for issue in issues:
-            user_prompts.append(
-                self._build_challenger_user_prompt(
-                    issue=issue,
-                    function_context=function_context,
-                    trace_context=trace_context,
-                    supported_tools=supported_tools,
-                )
+            tool_ctx = ToolContext(
+                repo_path=repo_path or '',
+                file_content_provider=self.file_content_provider,
+                artifacts_dir=artifacts_dir,
+                directory_tree_util=self.directory_tree_util,
+                ignore_dirs=set(self.config.get('exclude_directories', [])),
             )
-
-        try:
-            verdicts = runner.run_many(stage, user_prompts, tools=tools)
+            tools = build_default_registry(
+                tool_ctx,
+                knowledge_store=self.knowledge_store,
+                knowledge_subject=self.knowledge_subject,
+            )
+            self.logger.info("Tool registry initialized for Level 3 challenging")
+            return tools, None  # supported_tools filled in by the caller from the stage spec
         except Exception as e:
-            self.logger.error(f"SyncStageRunner.run_many crashed: {e}")
-            return self._dummy_challenge_issues(issues)
+            self.logger.warning(f"Failed to initialize tool registry: {e}", exc_info=True)
+            self.logger.warning("Level 3 challenging will proceed without file reading tools")
+            return None, []
 
-        # Assemble results.
+    def _apply_challenge_verdicts(
+        self,
+        issues: List[Dict[str, Any]],
+        verdicts: List[Optional[Any]],
+    ) -> List[Dict[str, Any]]:
+        """Keep issues the verdict says to keep (or gave no verdict for);
+        drop and save the rest. Shared by the sync and async challenge paths."""
         challenged_issues: List[Dict[str, Any]] = []
         dropped_count = 0
         for i, (issue, verdict) in enumerate(zip(issues, verdicts), 1):
@@ -474,6 +424,207 @@ class LLMResponseChallenger:
                 f"LLMResponseChallenger: Level 3 kept all {challenged_count} issues"
             )
         return challenged_issues
+
+    def _llm_challenge_issues(self, issues: List[Dict[str, Any]], function_context: Optional[str] = None, trace_context: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+        """
+        Real LLM-based challenging using structured tools like the main code analyzer.
+
+        Uses the new async stack (`SyncStageRunner` + `stage_response_challenger`)
+        from a sync entry point — spins up a short-lived `AsyncLLMClient` for the
+        duration of the batch, then closes it.
+
+        Args:
+            issues: List of issue dictionaries
+            function_context: Optional original function code context for better analysis
+            trace_context: Optional trace context for trace analysis
+        """
+        from ..llm import (
+            SyncStageRunner,
+            make_client_config_from_dict,
+            stage_response_challenger,
+        )
+
+        original_count = len(issues)
+        self.logger.info(f"LLMResponseChallenger: Starting Level 3 challenging of {original_count} issues")
+
+        # Load the response challenger prompt.
+        from ..core.prompts.prompt_files import read_prompt_file
+
+        try:
+            system_prompt = read_prompt_file("responseChallenger.md")
+        except Exception as e:
+            self.logger.error(f"Failed to load response challenger prompt: {e}", exc_info=True)
+            return self._dummy_challenge_issues(issues)
+
+        # Build the sync LLM client.
+        try:
+            client_config = make_client_config_from_dict(
+                api_key=self.api_key,
+                config=self.config,
+                default_api_url=DEFAULT_LLM_API_END_POINT,
+                default_model=DEFAULT_LLM_MODEL,
+                default_max_tokens=DEFAULT_MAX_TOKENS,
+            )
+            runner = SyncStageRunner(client_config)
+            self.logger.info("Initialized SyncStageRunner for Level 3 challenging")
+        except Exception as e:
+            self.logger.error(f"Failed to initialize SyncStageRunner: {e}", exc_info=True)
+            return self._dummy_challenge_issues(issues)
+
+        # Build the stage first so the advertised tool list in the prompt
+        # mirrors the stage spec's `supported_tools` — the only set the
+        # registry will actually permit at execute time. Hardcoding a
+        # separate list here is what previously caused the LLM to call
+        # tools the registry then rejected.
+        stage = stage_response_challenger(
+            system_prompt, max_iterations=RESPONSE_CHALLENGER_MAX_ITERATIONS
+        )
+        if self.knowledge_store is None:
+            # No store to back lookup_knowledge/store_knowledge — drop them
+            # instead of advertising tools that can only ever answer
+            # "unavailable".
+            from ..llm.tools.knowledge_tools import knowledge_tool_names
+
+            stage = dataclasses.replace(
+                stage,
+                supported_tools=frozenset(stage.supported_tools) - frozenset(knowledge_tool_names()),
+            )
+
+        # Build the tool registry. The advertised list shown in each
+        # user prompt is derived from the stage spec.
+        tools, _ = self._build_challenge_tools()
+        supported_tools = sorted(stage.supported_tools) if tools is not None else []
+        if tools is not None:
+            self.logger.info(
+                f"Tool registry initialized with {len(supported_tools)} tools for Level 3 challenging"
+            )
+
+        # Build user prompts for all issues up front so the httpx pool is
+        # amortized across the batch.
+        user_prompts: List[str] = []
+        for issue in issues:
+            user_prompts.append(
+                self._build_challenger_user_prompt(
+                    issue=issue,
+                    function_context=function_context,
+                    trace_context=trace_context,
+                    supported_tools=supported_tools,
+                )
+            )
+
+        try:
+            verdicts = runner.run_many(stage, user_prompts, tools=tools)
+        except Exception as e:
+            self.logger.error(f"SyncStageRunner.run_many crashed: {e}", exc_info=True)
+            return self._dummy_challenge_issues(issues)
+
+        return self._apply_challenge_verdicts(issues, verdicts)
+
+    async def afilter_issues(
+        self,
+        issues: List[Dict[str, Any]],
+        function_context: Optional[str] = None,
+        trace_context: Optional[Dict[str, Any]] = None,
+        *,
+        llm: "AsyncLLMClient",
+        rate_limiter: Optional["AsyncRateLimiter"] = None,
+        max_concurrency: int = 5,
+    ) -> List[Dict[str, Any]]:
+        """Async counterpart of `challenge_issues`.
+
+        Runs every issue's challenge call on the caller's shared
+        `AsyncLLMClient` (the session's pooled client) through `bounded_gather`
+        instead of spinning up a private client via `SyncStageRunner`.
+        """
+        if trace_context:
+            self.set_trace_context(trace_context)
+        if not issues:
+            return issues
+
+        if not self.is_available():
+            original_count = len(issues)
+            self.logger.info(
+                f"LLMResponseChallenger: Level 3 filtering not available - returning all {original_count} issues"
+            )
+            return issues
+
+        if self.api_key == "dummy-key":
+            return self._dummy_challenge_issues(issues, function_context)
+
+        return await self._async_llm_challenge_issues(
+            issues,
+            function_context,
+            trace_context,
+            llm=llm,
+            rate_limiter=rate_limiter,
+            max_concurrency=max_concurrency,
+        )
+
+    async def _async_llm_challenge_issues(
+        self,
+        issues: List[Dict[str, Any]],
+        function_context: Optional[str],
+        trace_context: Optional[Dict[str, Any]],
+        *,
+        llm: "AsyncLLMClient",
+        rate_limiter: Optional["AsyncRateLimiter"],
+        max_concurrency: int,
+    ) -> List[Dict[str, Any]]:
+        from ..llm import IterativeRunner, bounded_gather, coerce_outcome_value, stage_response_challenger
+        from ..llm.tools.knowledge_tools import knowledge_tool_names
+
+        original_count = len(issues)
+        self.logger.info(
+            f"LLMResponseChallenger: Starting Level 3 challenging of {original_count} issues (async)"
+        )
+
+        from ..core.prompts.prompt_files import read_prompt_file
+
+        try:
+            system_prompt = read_prompt_file("responseChallenger.md")
+        except Exception as e:
+            self.logger.error(f"Failed to load response challenger prompt: {e}", exc_info=True)
+            return self._dummy_challenge_issues(issues)
+
+        stage = stage_response_challenger(
+            system_prompt, max_iterations=RESPONSE_CHALLENGER_MAX_ITERATIONS
+        )
+        if self.knowledge_store is None:
+            stage = dataclasses.replace(
+                stage,
+                supported_tools=frozenset(stage.supported_tools) - frozenset(knowledge_tool_names()),
+            )
+
+        tools, _ = self._build_challenge_tools()
+        supported_tools = sorted(stage.supported_tools) if tools is not None else []
+        if tools is not None:
+            self.logger.info(
+                f"Tool registry initialized with {len(supported_tools)} tools for Level 3 challenging (async)"
+            )
+
+        runner = IterativeRunner(llm)
+
+        async def _verdict_for(issue: Dict[str, Any]) -> Optional[Any]:
+            user_prompt = self._build_challenger_user_prompt(
+                issue=issue,
+                function_context=function_context,
+                trace_context=trace_context,
+                supported_tools=supported_tools,
+            )
+            outcome = await runner.run(stage, user_prompt=user_prompt, tools=tools)
+            if outcome.error or outcome.value is None:
+                return None
+            try:
+                return coerce_outcome_value(outcome.value)
+            except json.JSONDecodeError as exc:
+                self.logger.warning(f"[response_challenger] Stage output was not valid JSON: {exc}")
+                return None
+
+        outcomes = await bounded_gather(
+            issues, _verdict_for, max_concurrency=max_concurrency, rate_limiter=rate_limiter
+        )
+        verdicts = [outcome.result if outcome.ok else None for outcome in outcomes]
+        return self._apply_challenge_verdicts(issues, verdicts)
 
     def _build_challenger_user_prompt(
         self,
@@ -542,7 +693,7 @@ class LLMResponseChallenger:
                             )
                             file_content_provided = True
                 except Exception as e:
-                    self.logger.debug(f"Failed to pre-fetch file content for issue: {e}")
+                    self.logger.debug(f"Failed to pre-fetch file content for issue: {e}", exc_info=True)
 
         if file_content_section:
             context_parts.append(file_content_section)
@@ -583,34 +734,25 @@ class LLMResponseChallenger:
             )
 
         # Last-resort fallback if the template files are missing.
-        if file_content_provided:
-            return (
-                "Please analyze this code issue and determine if it's worth pursuing.\n\n"
-                "The source code has been provided below for your analysis. You do NOT need to use "
-                "tools to read the file - the relevant code is already included.\n\n"
-                f"{context_section}\n\n"
-                "ISSUE DETAILS:\n"
-                f"{issue_details_json}\n\n"
-                "FILE LOCATION:\n"
-                f"- File: {file_path_str}\n"
-                f"- Line: {line_number_str}\n\n"
-                "Respond with JSON format:\n"
-                "- To filter out the issue: {\"result\": true, \"reason\": \"...\"}\n"
-                "- To keep the issue: {\"result\": false, \"reason\": \"...\"}"
-            )
-        return (
-            "Please analyze this code issue and determine if it's worth pursuing.\n\n"
-            "IMPORTANT: You must use the available tools to read the actual source code before making "
-            "your decision. The file path and line number are provided below.\n\n"
-            f"{context_section}\n\n"
-            "ISSUE DETAILS:\n"
-            f"{issue_details_json}\n\n"
-            "FILE LOCATION:\n"
-            f"- File: {file_path_str}\n"
-            f"- Line: {line_number_str}\n\n"
-            "Respond with JSON format:\n"
-            "- To filter out the issue: {\"result\": true, \"reason\": \"...\"}\n"
-            "- To keep the issue: {\"result\": false, \"reason\": \"...\"}"
+        from ..core.prompts.fallback_prompts import (
+            FALLBACK_CHALLENGER_USER_PROMPT_NO_CONTENT,
+            FALLBACK_CHALLENGER_USER_PROMPT_WITH_CONTENT,
+        )
+        from ..core.prompts.prompt_files import fill_placeholders
+
+        fallback_template = (
+            FALLBACK_CHALLENGER_USER_PROMPT_WITH_CONTENT
+            if file_content_provided
+            else FALLBACK_CHALLENGER_USER_PROMPT_NO_CONTENT
+        )
+        return fill_placeholders(
+            fallback_template,
+            {
+                "context_section": context_section,
+                "issue_details_json": issue_details_json,
+                "file_path": file_path_str,
+                "line_number": line_number_str,
+            },
         )
     
     def is_available(self) -> bool:

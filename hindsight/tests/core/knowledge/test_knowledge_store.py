@@ -62,10 +62,36 @@ def test_subject_isolation(store):
     store.record_learning("code", "summary", "k1", "code one", confidence=0.5)
     store.record_learning("trace", "invariant", "k2", "trace one", confidence=0.5)
     store.record_learning("diff", "summary", "k3", "diff one", confidence=0.5)
+    store.record_learning("spindump", "summary", "k4", "spindump one", confidence=0.5)
 
     assert len(store.recall_by_topic("code", "one")) == 1
     assert len(store.recall_by_topic("trace", "one")) == 1
     assert len(store.recall_by_topic("diff", "one")) == 1
+    assert len(store.recall_by_topic("spindump", "one")) == 1
+
+
+def test_spindump_subject_is_isolated_from_trace(store):
+    """System-frame and daemon-idle learnings must not leak into repo trace
+    analysis, and either subject must be wipeable without the other."""
+    store.record_learning(
+        "spindump", "invariant", "mach_msg_overwrite",
+        "parked runloop wait, not actionable", confidence=0.9,
+        function_name="mach_msg_overwrite",
+    )
+    store.record_learning(
+        "trace", "summary", "mach_msg_overwrite",
+        "trace-side note about the same symbol", confidence=0.9,
+        function_name="mach_msg_overwrite",
+    )
+
+    spindump_hits = store.recall_by_function("spindump", "mach_msg_overwrite")
+    trace_hits = store.recall_by_function("trace", "mach_msg_overwrite")
+    assert len(spindump_hits) == 1 and len(trace_hits) == 1
+    assert spindump_hits[0]["summary"] != trace_hits[0]["summary"]
+
+    assert store.delete_subject("spindump") == 1
+    assert store.recall_by_function("spindump", "mach_msg_overwrite") == []
+    assert len(store.recall_by_function("trace", "mach_msg_overwrite")) == 1
 
 
 def test_kind_filter(store):
@@ -282,3 +308,59 @@ def test_fts_migration_from_two_column_index(tmp_path):
         assert hits[0]["function_name"] == "oldFn"
     finally:
         s.close()
+
+
+# ----------------------------------------------------------------------
+# Context manager / resource cleanup
+# ----------------------------------------------------------------------
+
+
+def test_context_manager_closes_connection_on_normal_exit(tmp_path):
+    import sqlite3
+
+    db = str(tmp_path / "k.db")
+    with KnowledgeStore(db_path=db, repo_name="demo") as s:
+        s.record_learning("code", "summary", "k", "v", confidence=0.5)
+        conn = s._conn
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
+
+
+def test_context_manager_closes_connection_on_exception(tmp_path):
+    import sqlite3
+
+    db = str(tmp_path / "k.db")
+    conn = None
+    with pytest.raises(ValueError):
+        with KnowledgeStore(db_path=db, repo_name="demo") as s:
+            conn = s._conn
+            raise ValueError("boom")
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
+
+
+def test_init_closes_connection_when_schema_setup_fails(tmp_path, monkeypatch):
+    import sqlite3
+
+    import hindsight.core.knowledge.knowledge_store as knowledge_store_module
+
+    db = str(tmp_path / "k.db")
+    created_connections = []
+    original_connect = sqlite3.connect
+
+    def spy_connect(*args, **kwargs):
+        conn = original_connect(*args, **kwargs)
+        created_connections.append(conn)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", spy_connect)
+    # Force the schema-creation step inside __init__ to fail so we can
+    # verify the connection it opened is closed rather than leaked.
+    monkeypatch.setattr(knowledge_store_module, "_SCHEMA_SQL", "THIS IS NOT VALID SQL;")
+
+    with pytest.raises(sqlite3.OperationalError):
+        KnowledgeStore(db_path=db, repo_name="demo")
+
+    assert len(created_connections) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        created_connections[0].execute("SELECT 1")

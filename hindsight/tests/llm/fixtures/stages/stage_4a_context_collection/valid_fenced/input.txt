@@ -1,0 +1,7 @@
+I gathered the context for `parseConfig` by reading the file and its callees.
+
+```json
+{"primary_function": {"name": "parseConfig", "file_path": "src/Config.swift", "source": "func parseConfig() {}"}, "callees": [{"name": "trim"}], "callers": [], "data_types": [], "constants_and_globals": [], "collection_notes": ["no external dependencies"]}
+```
+
+Let me know if you need anything else.

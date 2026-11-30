@@ -1,6 +1,6 @@
-Please analyze this code issue and determine if it's worth pursuing.
+Analyze this code issue. Decide if the issue is worth pursuing.
 
-IMPORTANT: You must use the available tools to read the actual source code before making your decision. The file path and line number are provided below.
+Use the available tools to read the actual source code before you decide. The file path and the line number are below.
 
 {context_section}
 
@@ -11,25 +11,27 @@ FILE LOCATION:
 - File: {file_path}
 - Line: {line_number}
 
-INSTRUCTIONS:
-1. Analyze the actual code to verify if the issue is legitimate
-2. Consider the validation checklist below
+## Instructions
 
-VALIDATION CHECKLIST:
-Before making your decision, please consider these critical questions:
+1. Check if the actual code shows the issue is real.
+2. Use the validation checklist below.
+
+## Validation checklist
+
+Answer these questions before you decide.
 
 1. Is there concrete evidence in the actual code?
-   - Can you point to specific lines or code patterns that support this issue?
-   - Is the issue based on actual observable code behavior rather than assumptions?
+   - Find the specific lines or the code pattern that supports the issue.
+   - Check if the issue is based on actual code behavior, not on an assumption.
 
-2. Would fixing this provide meaningful value?
-   - Would addressing this issue provide tangible benefits to code quality, performance, or maintainability?
-   - Is this worth a developer's time to investigate and fix?
+2. Would fixing the issue give real value?
+   - Check if fixing the issue gives a real benefit to code quality, performance, or maintainability.
+   - Check if the issue is worth an engineer's time to investigate and fix.
 
-Based on your analysis as a senior software engineer and the validation checklist above, should this issue be kept (legitimate bug/optimization) or filtered out (false positive/not worth pursuing)?
+Decide, as a senior software engineer, using your analysis and the validation checklist above. Keep this issue if it is legitimate (a real issue or optimization). Reject it if it is a false positive or not worth pursuing.
 
-IMPORTANT: You MUST provide a detailed "reason" field in your response explaining your decision, regardless of whether you keep or filter the issue.
+Give a detailed "reason" field in your response. Explain your decision for both a kept issue and a rejected issue.
 
-Respond with JSON format:
-- To filter out the issue: {{"result": true, "reason": "detailed explanation of why this is a false positive or not worth pursuing"}}
+Respond in this JSON format:
+- To reject the issue: {{"result": true, "reason": "detailed explanation of why this is a false positive or not worth pursuing"}}
 - To keep the issue: {{"result": false, "reason": "detailed explanation of why this is a legitimate issue worth fixing, including specific evidence from the code"}}

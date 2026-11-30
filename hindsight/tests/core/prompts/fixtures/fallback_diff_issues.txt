@@ -1,0 +1,16 @@
+CRITICAL: Your previous response did not contain a valid diff issues array.
+
+You MUST respond with ONLY a valid JSON ARRAY of issue objects (dicts). Focus on issues in CHANGED lines (marked `+` in the diff). If no issues are found in the changed lines, return exactly `[]`.
+
+### Required schema (each item)
+```json
+{
+  "file_path": "string", "file_name": "string", "function_name": "string",
+  "line_number": "string (must reference a changed/`+` line)",
+  "severity": "string — high | medium | low",
+  "issue": "string", "description": "string", "suggestion": "string",
+  "category": "string", "issueType": "string"
+}
+```
+
+Your response MUST start with `[` and end with `]`. Return JSON ONLY.

@@ -335,10 +335,16 @@ class VectorStore:
     def close(self) -> None:
         """
         Close the database connection.
-        
+
         Note: ChromaDB PersistentClient doesn't require explicit closing,
         but this method is provided for consistency.
         """
         self._collection = None
         self._client = None
         logger.debug("Vector store closed")
+
+    def __enter__(self) -> "VectorStore":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()

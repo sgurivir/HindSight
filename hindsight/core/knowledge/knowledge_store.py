@@ -1,10 +1,14 @@
-"""Unified knowledge store — shared across code, trace, and diff analyzers.
+"""Unified knowledge store — shared across code, trace, diff, and spindump analyzers.
 
-One `learnings` table with `subject` (`'code' | 'trace' | 'diff'`) and `kind`
+One `learnings` table with `subject`
+(`'code' | 'trace' | 'diff' | 'spindump'`) and `kind`
 (`'summary' | 'invariant' | 'finding' | 'optimization'`) discriminators.
 
 `subject` is fixed per call site (the code pipeline always writes `'code'`,
 the trace pipeline always writes `'trace'`) — never an LLM-facing parameter.
+Spindump analysis gets its own subject so system-frame and daemon-idle
+learnings stay out of repo trace analysis, and either can be wiped without
+touching the other.
 
 UPSERT uniqueness key is `(subject, repo_name, kind, entity_key, checksum, tags)`,
 so re-asserting the same learning updates rather than duplicates.
@@ -89,7 +93,7 @@ END;
 """
 
 
-VALID_SUBJECTS = frozenset({"code", "trace", "diff"})
+VALID_SUBJECTS = frozenset({"code", "trace", "diff", "spindump"})
 VALID_KINDS = frozenset({"summary", "invariant"})
 
 
@@ -135,20 +139,31 @@ class KnowledgeStore:
         self._repo_name = repo_name or ""
         os.makedirs(os.path.dirname(self._db_path) or ".", exist_ok=True)
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        needs_rebuild = self._migrate_fts_if_needed(self._conn)
-        self._conn.executescript(_SCHEMA_SQL)
-        if needs_rebuild:
-            # `learnings` may already contain rows from before the FTS
-            # migration; rebuild so lookup_knowledge can find them.
-            self._conn.execute("INSERT INTO learnings_fts(learnings_fts) VALUES('rebuild')")
-        self._conn.commit()
+        try:
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            needs_rebuild = self._migrate_fts_if_needed(self._conn)
+            self._conn.executescript(_SCHEMA_SQL)
+            if needs_rebuild:
+                # `learnings` may already contain rows from before the FTS
+                # migration; rebuild so lookup_knowledge can find them.
+                self._conn.execute("INSERT INTO learnings_fts(learnings_fts) VALUES('rebuild')")
+            self._conn.commit()
+        except Exception:
+            self._conn.close()
+            raise
         # macOS libsqlite3 traps on truly-concurrent connection access even
         # with check_same_thread=False — serialize at the Python level. SQLite
         # itself is fast enough that this is not a real bottleneck here.
         self._lock = threading.Lock()
         logger.info(f"KnowledgeStore opened at {self._db_path} (repo={self._repo_name})")
+
+    def __enter__(self) -> "KnowledgeStore":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
 
     @staticmethod
     def _migrate_fts_if_needed(conn: sqlite3.Connection) -> bool:

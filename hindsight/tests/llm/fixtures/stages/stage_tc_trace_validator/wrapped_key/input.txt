@@ -1,0 +1,1 @@
+[{"valid": true, "low_confidence": false, "reason": "Confirmed by reading the source."}]

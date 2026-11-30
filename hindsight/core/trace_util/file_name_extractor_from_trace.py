@@ -9,7 +9,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import List, Optional, Dict
+from typing import TYPE_CHECKING, List, Optional, Dict
 
 from ...llm import (
     make_client_config_from_dict,
@@ -17,10 +17,13 @@ from ...llm import (
 )
 from ..constants import DEFAULT_LLM_MODEL, DEFAULT_LLM_API_END_POINT, DEFAULT_MAX_TOKENS
 from ...utils.config_util import load_config_tolerant, get_api_key_from_config, get_llm_provider_type
-from ...utils.file_util import read_file
 from ...utils.log_util import get_logger
 from ..prompts.fallback_prompts import FALLBACK_FILE_NAME_EXTRACTION_SYSTEM
+from ..prompts.prompt_files import read_prompt_file
 from ...utils.file_content_provider import FileContentProvider
+
+if TYPE_CHECKING:
+    from ...llm import AsyncLLMClient
 
 logger = get_logger(__name__)
 
@@ -79,14 +82,13 @@ class FileNameExtractorFromTrace:
             str: System prompt content
         """
         try:
-            # Get the path to the system prompt file
-            prompt_file = Path(__file__).parent.parent / "prompts" / "systemPromptFileNameExtraction.md"
-            
-            if not prompt_file.exists():
+            prompt_file = "systemPromptFileNameExtraction.md"
+            try:
+                content = read_prompt_file(prompt_file)
+            except FileNotFoundError:
                 logger.error(f"System prompt file not found: {prompt_file}")
                 return FALLBACK_FILE_NAME_EXTRACTION_SYSTEM
-            
-            content = read_file(str(prompt_file))
+
             if content:
                 logger.info("Successfully loaded system prompt for file name extraction")
                 return content
@@ -96,7 +98,7 @@ class FileNameExtractorFromTrace:
                 
         except Exception as e:
             logger.error(f"Error loading system prompt: {e}")
-            return "You are a file name extraction assistant. Extract all file names from the given trace data and return them as a JSON array."
+            return FALLBACK_FILE_NAME_EXTRACTION_SYSTEM
 
     def extract_file_names(self, trace_content: str) -> List[str]:
         """
@@ -111,62 +113,88 @@ class FileNameExtractorFromTrace:
         try:
             logger.info(f"Extracting file names from trace content ({len(trace_content)} characters)")
 
-            user_message = (
-                "Extract all file names from the following trace data:\n\n"
-                f"{trace_content}"
-            )
-
             response_content = one_shot_text_sync(
                 self._client_config,
                 system_prompt=self.system_prompt,
-                user_prompt=user_message,
+                user_prompt=self._build_user_message(trace_content),
                 enable_system_cache=True,
             )
-
-            if not response_content:
-                logger.error("No response from LLM (or upstream error)")
-                return []
-
-            # Parse JSON response - handle markdown code blocks
-            try:
-                cleaned_content = self._extract_json_from_response(response_content)
-                file_names = json.loads(cleaned_content)
-                if isinstance(file_names, list):
-                    validated_names = []
-                    for name in file_names:
-                        if isinstance(name, str) and name.strip():
-                            validated_names.append(name.strip())
-                        elif name:
-                            logger.debug(
-                                f"Filtered out invalid file name: {repr(name)} "
-                                f"(type: {type(name)})"
-                            )
-                    logger.info(
-                        f"Successfully extracted {len(validated_names)} file names "
-                        f"(filtered from {len(file_names)} total)"
-                    )
-                    return validated_names
-                logger.error("LLM response is not a JSON array")
-                return []
-            except json.JSONDecodeError as e:
-                logger.error(f"Failed to parse LLM response as JSON: {e}")
-                logger.debug(f"Raw response: {response_content}")
-                logger.debug(
-                    f"Cleaned content: {self._extract_json_from_response(response_content)}"
-                )
-                return []
-
+            return self._parse_file_names_response(response_content)
         except Exception as e:
             logger.error(f"Error extracting file names: {e}")
+            return []
+
+    async def aextract_file_names(self, trace_content: str, *, llm: "AsyncLLMClient") -> List[str]:
+        """Async counterpart of `extract_file_names`.
+
+        Runs on the caller's shared `AsyncLLMClient` (the session's pooled
+        client) instead of spinning up a private one via `one_shot_text_sync`.
+        """
+        from ...llm.callsite import one_shot_text
+
+        try:
+            logger.info(f"Extracting file names from trace content ({len(trace_content)} characters)")
+
+            response_content = await one_shot_text(
+                llm,
+                system_prompt=self.system_prompt,
+                user_prompt=self._build_user_message(trace_content),
+                enable_system_cache=True,
+            )
+            return self._parse_file_names_response(response_content)
+        except Exception as e:
+            logger.error(f"Error extracting file names: {e}")
+            return []
+
+    @staticmethod
+    def _build_user_message(trace_content: str) -> str:
+        return (
+            "Extract all file names from the following trace data:\n\n"
+            f"{trace_content}"
+        )
+
+    def _parse_file_names_response(self, response_content: Optional[str]) -> List[str]:
+        """Shared JSON-array parsing for `extract_file_names` / `aextract_file_names`."""
+        if not response_content:
+            logger.error("No response from LLM (or upstream error)")
+            return []
+
+        # Parse JSON response - handle markdown code blocks
+        try:
+            cleaned_content = self._extract_json_from_response(response_content)
+            file_names = json.loads(cleaned_content)
+            if isinstance(file_names, list):
+                validated_names = []
+                for name in file_names:
+                    if isinstance(name, str) and name.strip():
+                        validated_names.append(name.strip())
+                    elif name:
+                        logger.debug(
+                            f"Filtered out invalid file name: {repr(name)} "
+                            f"(type: {type(name)})"
+                        )
+                logger.info(
+                    f"Successfully extracted {len(validated_names)} file names "
+                    f"(filtered from {len(file_names)} total)"
+                )
+                return validated_names
+            logger.error("LLM response is not a JSON array")
+            return []
+        except json.JSONDecodeError as e:
+            logger.error(f"Failed to parse LLM response as JSON: {e}")
+            logger.debug(f"Raw response: {response_content}")
+            logger.debug(
+                f"Cleaned content: {self._extract_json_from_response(response_content)}"
+            )
             return []
 
     def _extract_json_from_response(self, response_content: str) -> str:
         """
         Extract JSON content from LLM response, handling markdown code blocks.
-        
+
         Args:
             response_content: Raw response content from LLM
-            
+
         Returns:
             str: Cleaned JSON content
         """
@@ -298,6 +326,29 @@ class FileNameExtractorFromTrace:
         for file_name, paths in found_files.items():
             all_paths.extend(paths)
         
+        logger.info(f"Found {len(all_paths)} total file paths in repository from {len(file_names)} extracted file names")
+        return all_paths
+
+    async def aget_all_file_paths(self, trace_content: str, *, llm: "AsyncLLMClient") -> List[str]:
+        """Async counterpart of `get_all_file_paths`, driven on `llm`.
+
+        `find_files_in_repository` only touches the local file system (no
+        network), so it runs in a thread rather than needing its own async
+        variant.
+        """
+        import asyncio
+
+        file_names = await self.aextract_file_names(trace_content, llm=llm)
+        if not file_names:
+            logger.info("No file names extracted from trace")
+            return []
+
+        found_files = await asyncio.to_thread(self.find_files_in_repository, file_names)
+
+        all_paths = []
+        for file_name, paths in found_files.items():
+            all_paths.extend(paths)
+
         logger.info(f"Found {len(all_paths)} total file paths in repository from {len(file_names)} extracted file names")
         return all_paths
 

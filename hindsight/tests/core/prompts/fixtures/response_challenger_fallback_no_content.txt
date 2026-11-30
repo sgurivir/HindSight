@@ -1,0 +1,31 @@
+Please analyze this code issue and determine if it's worth pursuing.
+
+IMPORTANT: You must use the available tools to read the actual source code before making your decision. The file path and line number are provided below.
+
+AVAILABLE TOOLS:
+You have access to these tools to gather code context:
+- readFile
+
+
+IMPORTANT: Use these tools to read the actual file contents and verify the issue. Start by reading the file at the specified location.
+
+ISSUE DETAILS:
+{
+  "issue": "x",
+  "category": "",
+  "issueType": "",
+  "severity": "",
+  "description": "",
+  "suggestion": "",
+  "file_path": "a.py",
+  "line_number": "1",
+  "code_snippet": ""
+}
+
+FILE LOCATION:
+- File: a.py
+- Line: 1
+
+Respond with JSON format:
+- To filter out the issue: {"result": true, "reason": "..."}
+- To keep the issue: {"result": false, "reason": "..."}

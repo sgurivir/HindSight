@@ -73,23 +73,23 @@ categories:
       - id: "CWE-120"
         name: "Buffer Overflow (Classic)"
         anti_pattern: "Fixed-size buffer written with data whose length is controlled by external input without bounds check"
-        data_flow_signal: "external input → strcpy/strcat/memcpy/sprintf with size from input → fixed-size stack/heap buffer"
+        data_flow_signal: "external input → strcpy/strcat/memcpy/sprintf or Swift Data.copyBytes(to:count:) / UnsafeMutableRawPointer.copyMemory with size from input → fixed-size stack/heap buffer"
         severity: "critical"
-        languages: ["c", "cpp", "objc"]
+        languages: ["c", "cpp", "objc", "swift"]
 
       - id: "CWE-125"
         name: "Out-of-bounds Read"
         anti_pattern: "Array or buffer accessed at an index derived from external input without bounds validation"
-        data_flow_signal: "external input → index/offset → array subscript or pointer arithmetic without bounds check"
+        data_flow_signal: "external input → index/offset → array subscript, pointer arithmetic, withUnsafeBytes or UnsafeRawBufferPointer.load(fromByteOffset:as:) without bounds check"
         severity: "high"
-        languages: ["c", "cpp", "objc"]
+        languages: ["c", "cpp", "objc", "swift"]
 
       - id: "CWE-787"
         name: "Out-of-bounds Write"
         anti_pattern: "Write to memory location calculated from external input without validating it stays within buffer bounds"
-        data_flow_signal: "external input → offset/index → write to buffer[offset] without validating offset < buffer_size"
+        data_flow_signal: "external input → offset/index → write to buffer[offset] / UnsafeMutableRawPointer.storeBytes / withUnsafeMutableBufferPointer subscript without validating offset < buffer_size"
         severity: "critical"
-        languages: ["c", "cpp", "objc"]
+        languages: ["c", "cpp", "objc", "swift"]
 
       - id: "CWE-416"
         name: "Use After Free"
@@ -115,9 +115,9 @@ categories:
       - id: "CWE-122"
         name: "Heap-based Buffer Overflow"
         anti_pattern: "Heap-allocated buffer overwritten past its allocated size"
-        data_flow_signal: "malloc(N) → write more than N bytes via memcpy/loop/strcpy with external-controlled length"
+        data_flow_signal: "malloc(N) / UnsafeMutableRawPointer.allocate(byteCount: N) → write more than N bytes via memcpy/loop/strcpy/withUnsafeMutableBufferPointer with external-controlled length"
         severity: "critical"
-        languages: ["c", "cpp", "objc"]
+        languages: ["c", "cpp", "objc", "swift"]
 
       - id: "CWE-824"
         name: "Access of Uninitialized Pointer"
@@ -125,6 +125,55 @@ categories:
         data_flow_signal: "pointer declaration without init → conditional assignment (may be skipped) → dereference"
         severity: "high"
         languages: ["c", "cpp", "objc"]
+
+      - id: "CWE-124"
+        name: "Buffer Underwrite"
+        anti_pattern: "Write to memory before the start of a buffer via a negative or underflowed index or pointer decrement"
+        data_flow_signal: "external input → index/offset that can be negative or underflow (idx - n, ptr - n) → buffer[idx] / UnsafeMutableRawPointer.advanced(by:) write without idx >= 0 check"
+        severity: "critical"
+        languages: ["c", "cpp", "objc", "swift"]
+
+      - id: "CWE-127"
+        name: "Buffer Under-read"
+        anti_pattern: "Read from memory before the start of a buffer via a negative or underflowed index or pointer decrement"
+        data_flow_signal: "external input → index/offset that can be negative or underflow → buffer[idx] / ptr[-n] / UnsafeRawBufferPointer.load(fromByteOffset:as:) read without lower-bound check"
+        severity: "high"
+        languages: ["c", "cpp", "objc", "swift"]
+
+      - id: "CWE-130"
+        name: "Improper Handling of Length Parameter Inconsistency"
+        anti_pattern: "Declared length field in a message or record trusted without checking it against the actual payload size"
+        data_flow_signal: "external message → length/count header field → memcpy/Data.copyBytes(to:count:)/parse loop using declared length instead of min(declared, actual received size)"
+        severity: "high"
+        languages: ["c", "cpp", "objc", "swift"]
+
+      - id: "CWE-131"
+        name: "Incorrect Calculation of Buffer Size"
+        anti_pattern: "Allocation size computed wrongly (missing sizeof multiplier, missing +1 for terminator, wrong element type)"
+        data_flow_signal: "external count → malloc(count) instead of malloc(count * sizeof(T)) / strlen(s) without +1 / UnsafeMutableRawPointer.allocate(byteCount:) with element count → subsequent full-size write"
+        severity: "critical"
+        languages: ["c", "cpp", "objc", "swift"]
+
+      - id: "CWE-170"
+        name: "Improper Null Termination"
+        anti_pattern: "String buffer filled without guaranteeing a NUL terminator, then used as a C string"
+        data_flow_signal: "external input → strncpy/memcpy/read/recv filling whole buffer without explicit NUL at buf[n-1] → strlen/strcpy/printf/%s/stringWithUTF8String"
+        severity: "high"
+        languages: ["c", "cpp", "objc"]
+
+      - id: "CWE-805"
+        name: "Buffer Access with Incorrect Length Value"
+        anti_pattern: "Buffer read or write uses a length value that does not match the destination buffer size"
+        data_flow_signal: "external or unrelated length → memcpy/memmove/strncpy/read/Data.copyBytes(to:count:) length argument not bounded by destination capacity"
+        severity: "critical"
+        languages: ["c", "cpp", "objc", "swift"]
+
+      - id: "CWE-806"
+        name: "Buffer Access Using Size of Source Buffer"
+        anti_pattern: "Copy operation sized by the source buffer length instead of the destination buffer capacity"
+        data_flow_signal: "external source → memcpy(dst, src, src_len) / strncpy(dst, src, strlen(src)) / copyMemory(from:byteCount: src.count) into smaller destination"
+        severity: "critical"
+        languages: ["c", "cpp", "objc", "swift"]
 
   - name: "Numeric Errors"
     id: "CWE-189"
@@ -256,7 +305,7 @@ categories:
       - id: "CWE-367"
         name: "TOCTOU Race Condition"
         anti_pattern: "A value or resource state is checked then used in a separate operation without holding a lock"
-        data_flow_signal: "stat/access/check → conditional → open/use without lock held across both operations"
+        data_flow_signal: "stat/access/check → conditional → open/use without lock held across both operations; caller identity/entitlement check done earlier than, or on a different message/connection than, the privileged action"
         severity: "high"
         languages: []
 
@@ -305,6 +354,13 @@ categories:
         severity: "critical"
         languages: []
 
+      - id: "CWE-290"
+        name: "Caller Identity Checked via PID Instead of Audit Token"
+        anti_pattern: "IPC peer authorized by process ID, which can be reused by another process between the check and the action (PID reuse race)"
+        data_flow_signal: "xpc_connection_get_pid / NSXPCConnection.processIdentifier / proc_pidpath(pid) / SecCodeCopyGuestWithAttributes(kSecGuestAttributePid) → authorization decision instead of xpc_connection_get_audit_token / auditToken / kSecGuestAttributeAudit"
+        severity: "high"
+        languages: ["swift", "objc", "c", "cpp"]
+
   - name: "Authorization Errors"
     id: "CWE-1212"
     entries:
@@ -319,6 +375,23 @@ categories:
         name: "Missing Authorization"
         anti_pattern: "Operation that should be restricted to certain roles/users has no authorization check"
         data_flow_signal: "authenticated request → privileged operation without role/permission/entitlement check"
+        severity: "high"
+        languages: []
+
+  - name: "Privilege Issues"
+    id: "CWE-265"
+    entries:
+      - id: "CWE-250"
+        name: "Execution with Unnecessary Privileges"
+        anti_pattern: "Code runs as root or with broad entitlements while handling untrusted input, without dropping privileges first"
+        data_flow_signal: "root daemon / privileged helper / broad entitlement → parses external input or performs file/network work without setuid/setgid drop or sandbox_init"
+        severity: "high"
+        languages: []
+
+      - id: "CWE-269"
+        name: "Improper Privilege Management"
+        anti_pattern: "Privileges are granted, elevated, dropped or delegated incorrectly (incomplete drop, wrong order, confused deputy)"
+        data_flow_signal: "external request → privileged helper/XPC service performs action on caller's behalf with its own privileges / setuid before setgid / unchecked setuid() return"
         severity: "high"
         languages: []
 
@@ -376,7 +449,7 @@ categories:
       - id: "CWE-940"
         name: "Improper Verification of Source"
         anti_pattern: "IPC message or URL scheme handler processes request without verifying the sender"
-        data_flow_signal: "URL scheme callback / XPC message / mach_msg → action without sourceApplication / entitlement / audit_token check"
+        data_flow_signal: "URL scheme callback / XPC message / mach_msg → action without sourceApplication / entitlement / audit token check (PID is not a valid identity)"
         severity: "high"
         languages: ["swift", "objc", "c"]
 
@@ -386,6 +459,16 @@ categories:
         data_flow_signal: "application(_:open:options:) / handleOpenURL → sensitive operation without auth check or user confirmation"
         severity: "high"
         languages: ["swift", "objc"]
+
+  - name: "Type Errors"
+    id: "CWE-136"
+    entries:
+      - id: "CWE-843"
+        name: "Type Confusion"
+        anti_pattern: "Decoded or IPC-received object used as a specific type without verifying its actual type"
+        data_flow_signal: "xpc_dictionary_get_value/xpc_array_get_value without xpc_get_type check / NSXPCInterface without setClasses:forSelector:argumentIndex:ofReply: / as! or C cast on decoded object → typed use"
+        severity: "high"
+        languages: ["swift", "objc", "c", "cpp"]
 
   - name: "Data Validation Issues"
     id: "CWE-1215"
@@ -403,6 +486,27 @@ categories:
         data_flow_signal: "external input → used as array subscript / pointer offset without 0 <= idx < count check"
         severity: "high"
         languages: ["c", "cpp", "objc", "swift"]
+
+      - id: "CWE-20"
+        name: "Improper Input Validation"
+        anti_pattern: "External input is acted on without checking it is one of the values the code supports"
+        data_flow_signal: "external input (header type, message kind, version, enum raw value) → dispatch / state change / length computation with no check for unsupported or unknown values"
+        severity: "high"
+        languages: []
+
+      - id: "CWE-478"
+        name: "Missing Default Case in Multiple Condition Expression"
+        anti_pattern: "switch or if/else-if chain over a value handles only some of its possible values and has no default or final else"
+        data_flow_signal: "external or cross-function value → switch / if-else chain with no default → unhandled value falls through with uninitialized length, state, or result"
+        severity: "medium"
+        languages: ["c", "cpp", "objc", "swift"]
+
+      - id: "CWE-1287"
+        name: "Improper Validation of Specified Type of Input"
+        anti_pattern: "Code assumes input is of a particular type or kind without checking the type field or tag it was given"
+        data_flow_signal: "type / tag / content-type field from input → parsed or cast as an assumed type without rejecting unsupported types"
+        severity: "medium"
+        languages: []
 
   - name: "State Issues"
     id: "CWE-371"

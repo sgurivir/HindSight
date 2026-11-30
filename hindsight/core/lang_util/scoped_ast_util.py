@@ -512,16 +512,17 @@ class ScopedASTUtil:
                 kotlin_classes_out=kotlin_data_types_out
             )
 
+        # Java analysis disabled: the tree-sitter Java grammar is no longer a dependency.
         java_symbols, java_graph = [], []
-        if java_files:
-            java_symbols, java_graph = ScopedASTUtil._run_scoped_java_analysis(
-                repo_root=repo_root,
-                source_files=java_files,
-                ignore_dirs=ignore_dirs,
-                java_functions_out=java_symbols_out,
-                java_graph_out=java_graph_out,
-                java_classes_out=java_data_types_out
-            )
+        # if java_files:
+        #     java_symbols, java_graph = ScopedASTUtil._run_scoped_java_analysis(
+        #         repo_root=repo_root,
+        #         source_files=java_files,
+        #         ignore_dirs=ignore_dirs,
+        #         java_functions_out=java_symbols_out,
+        #         java_graph_out=java_graph_out,
+        #         java_classes_out=java_data_types_out
+        #     )
 
         go_symbols, go_graph = [], []
         if go_files:

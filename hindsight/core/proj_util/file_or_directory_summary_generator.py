@@ -18,7 +18,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 # Add the project root to Python path for imports
 project_root = Path(__file__).parent.parent.parent.parent
@@ -30,7 +30,9 @@ from hindsight.core.constants import (
     DEFAULT_MAX_TOKENS,
 )
 from hindsight.core.prompts.fallback_prompts import FALLBACK_FILE_SUMMARY_SYSTEM
+from hindsight.core.prompts.prompt_files import read_prompt_file
 from hindsight.llm.bedrock import LLMClientConfig
+from hindsight.llm.iterate import IterativeRunner, coerce_outcome_value
 from hindsight.llm.stages import stage_file_summary
 from hindsight.llm.sync_bridge import SyncStageRunner
 from hindsight.llm.tools import ToolContext, build_default_registry
@@ -44,16 +46,18 @@ from hindsight.utils.file_content_provider import FileContentProvider
 from hindsight.utils.log_util import get_logger, setup_default_logging
 from hindsight.utils.output_directory_provider import get_output_directory_provider
 
+if TYPE_CHECKING:
+    from hindsight.llm import AsyncLLMClient
+
 setup_default_logging()
 logger = get_logger(__name__)
 
 
 def load_system_prompt() -> str:
     """Load the system prompt from the markdown file."""
-    prompt_file = project_root / "hindsight" / "core" / "prompts" / "fileSummaryPrompt.md"
+    prompt_file = "fileSummaryPrompt.md"
     try:
-        with open(prompt_file, "r", encoding="utf-8") as f:
-            content = f.read()
+        content = read_prompt_file(prompt_file)
         # Skip the title line.
         lines = content.split("\n")
         return "\n".join(lines[1:]).strip()
@@ -63,9 +67,8 @@ def load_system_prompt() -> str:
 
 
 def _load_user_prompt_template() -> Optional[str]:
-    template_path = project_root / "hindsight" / "core" / "prompts" / "fileSummaryUserPrompt.md"
     try:
-        return template_path.read_text(encoding="utf-8")
+        return read_prompt_file("fileSummaryUserPrompt.md")
     except Exception:
         return None
 
@@ -145,19 +148,7 @@ class FileOrDirectorySummaryGenerator:
 
         registry = self._get_or_create_registry(root)
         system_prompt = load_system_prompt()
-
-        template = _load_user_prompt_template()
-        if template:
-            user_prompt = template.replace("{relative_path}", relative_path)
-        else:
-            user_prompt = (
-                f"Please analyze the file '{relative_path}' and provide a 2-3 line summary of what it does.\n\n"
-                "Use the available tools to read the file contents and understand its purpose. Focus on:\n"
-                "1. What the file's primary function or purpose is\n"
-                "2. Key components it contains (classes, functions, configurations, etc.)\n"
-                "3. How it fits into the broader codebase\n\n"
-                f"File to analyze: {relative_path}"
-            )
+        user_prompt = self._build_user_prompt(relative_path)
 
         try:
             runner = SyncStageRunner(self._client_config)
@@ -167,6 +158,56 @@ class FileOrDirectorySummaryGenerator:
             logger.error(error_msg)
             return error_msg
 
+        return self._summary_from_verdict(verdict, relative_path)
+
+    async def aget_summary_of_file(
+        self, root: str, relative_path: str, *, llm: "AsyncLLMClient"
+    ) -> str:
+        """Async counterpart of `get_summary_of_file`.
+
+        Runs on the caller's shared `AsyncLLMClient` (e.g. an
+        `AnalysisSession`'s pooled client) instead of spinning up a private
+        one via `SyncStageRunner`.
+        """
+        full_path = Path(root) / relative_path
+        if not full_path.exists():
+            return f"Error: File not found at {relative_path}"
+
+        registry = self._get_or_create_registry(root)
+        system_prompt = load_system_prompt()
+        user_prompt = self._build_user_prompt(relative_path)
+
+        try:
+            runner = IterativeRunner(llm)
+            outcome = await runner.run(
+                stage_file_summary(system_prompt), user_prompt=user_prompt, tools=registry
+            )
+            if outcome.error or outcome.value is None:
+                raise RuntimeError(outcome.error or "no result")
+            verdict = coerce_outcome_value(outcome.value)
+        except Exception as e:
+            error_msg = f"Error generating summary for {relative_path}: {e}"
+            logger.error(error_msg)
+            return error_msg
+
+        return self._summary_from_verdict(verdict, relative_path)
+
+    @staticmethod
+    def _build_user_prompt(relative_path: str) -> str:
+        template = _load_user_prompt_template()
+        if template:
+            return template.replace("{relative_path}", relative_path)
+        return (
+            f"Please analyze the file '{relative_path}' and provide a 2-3 line summary of what it does.\n\n"
+            "Use the available tools to read the file contents and understand its purpose. Focus on:\n"
+            "1. What the file's primary function or purpose is\n"
+            "2. Key components it contains (classes, functions, configurations, etc.)\n"
+            "3. How it fits into the broader codebase\n\n"
+            f"File to analyze: {relative_path}"
+        )
+
+    @staticmethod
+    def _summary_from_verdict(verdict: Any, relative_path: str) -> str:
         if not isinstance(verdict, dict) or "summary" not in verdict:
             logger.error(f"Failed to extract summary for {relative_path}; verdict={verdict!r}")
             return f"Error: Failed to generate summary for {relative_path}"

@@ -16,7 +16,7 @@ from hindsight.llm.tools import (
     build_default_registry,
     knowledge_tool_names,
     register_knowledge_tools,
-    validate_tool_parameters,
+    validate_tool_arguments,
 )
 from hindsight.llm.tools.registry import ToolRegistry
 
@@ -50,54 +50,54 @@ def test_tool_names_are_unified():
 
 
 def test_store_knowledge_only_requires_entity_key_and_summary():
-    ok, _ = validate_tool_parameters(
+    _, err = validate_tool_arguments(
         "store_knowledge",
         {"entity_key": "k", "summary": "s"},
     )
-    assert ok, "confidence and kind should not be required — defaults apply"
+    assert err is None, "confidence and kind should not be required — defaults apply"
 
 
 def test_store_knowledge_accepts_all_fields():
-    ok, _ = validate_tool_parameters(
+    _, err = validate_tool_arguments(
         "store_knowledge",
         {
             "kind": "summary", "entity_key": "k", "summary": "s",
             "confidence": 0.5, "behavior": "LINE 42: allocates X",
         },
     )
-    assert ok
+    assert err is None
 
 
 def test_lookup_knowledge_requires_query():
-    ok, err = validate_tool_parameters("lookup_knowledge", {})
-    assert not ok and "query" in err
+    _, err = validate_tool_arguments("lookup_knowledge", {})
+    assert err is not None and "query" in err
 
 
 def test_lookup_knowledge_accepts_alias_q():
-    ok, _ = validate_tool_parameters("lookup_knowledge", {"q": "hello"})
-    assert ok
+    _, err = validate_tool_arguments("lookup_knowledge", {"q": "hello"})
+    assert err is None
 
 
 def test_lookup_knowledge_accepts_alias_function_name_and_file_path():
-    ok, _ = validate_tool_parameters("lookup_knowledge", {"function_name": "parseJSON"})
-    assert ok
-    ok, _ = validate_tool_parameters("lookup_knowledge", {"file_path": "src/Cache.swift"})
-    assert ok
+    _, err = validate_tool_arguments("lookup_knowledge", {"function_name": "parseJSON"})
+    assert err is None
+    _, err = validate_tool_arguments("lookup_knowledge", {"file_path": "src/Cache.swift"})
+    assert err is None
 
 
-def test_store_knowledge_confidence_type_validation():
-    # `confidence` is optional in the schema (defaults to 0.8 at runtime), so
-    # schema-level validation doesn't reject a bad type. The runtime handler
-    # is the one that enforces number-ness — see the async test below.
-    ok, _ = validate_tool_parameters(
+def test_store_knowledge_rejects_non_numeric_confidence_at_schema_level():
+    # Unlike the legacy hand-written checker, the generated pydantic model
+    # validates optional fields' types too, so a bad `confidence` is now
+    # caught before the call ever reaches the handler.
+    _, err = validate_tool_arguments(
         "store_knowledge",
         {"entity_key": "k", "summary": "s", "confidence": "high"},
     )
-    assert ok
+    assert err is not None and "confidence" in err and "number" in err
 
 
 @pytest.mark.asyncio
-async def test_store_knowledge_runtime_rejects_non_numeric_confidence(store, tool_ctx):
+async def test_store_knowledge_registry_rejects_non_numeric_confidence(store, tool_ctx):
     reg = _registry(tool_ctx, store)
     out = await reg.execute(
         ToolCall(name="store_knowledge", args={
@@ -105,9 +105,8 @@ async def test_store_knowledge_runtime_rejects_non_numeric_confidence(store, too
         }),
         allowed=KB_ALLOWED,
     )
-    payload = json.loads(out)
-    assert payload["ok"] is False
-    assert "number" in payload["error"].lower()
+    assert out.startswith("Error:")
+    assert "confidence" in out and "number" in out
 
 
 # ----------------------------------------------------------------------

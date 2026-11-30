@@ -1,0 +1,21 @@
+{
+  "extracted": {
+    "changed_functions": [
+      {
+        "function_name": "trim",
+        "file_path": "src/Strings.swift",
+        "start_line": 1,
+        "end_line": 5,
+        "source": "func trim() {}",
+        "changed_lines": [],
+        "is_modified": true
+      }
+    ],
+    "diff_context": {
+      "total_lines_added": 0,
+      "total_lines_removed": 0,
+      "files_changed_in_diff": []
+    }
+  },
+  "valid": true
+}

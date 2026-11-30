@@ -5,9 +5,9 @@
         "function_name": "functionName",
         "line_number": "123",
         "severity": "high",
-        "issue": "Brief description of the issue",
-        "description": "Detailed explanation of the problem",
-        "suggestion": "How to fix this issue",
+        "issue": "One sentence a reader who has never opened this file can follow. State what the code does and what is wrong with it",
+        "description": "3 to 5 short sentences, one idea per sentence. Say what the code is for, when it runs, the issue, what triggers it, and the impact",
+        "suggestion": "2 to 4 short sentences. Say the concrete change to make. Name the file and the function. Say what the change costs",
         "category": "logicBug",
         "issueType": "logicBug"
     }

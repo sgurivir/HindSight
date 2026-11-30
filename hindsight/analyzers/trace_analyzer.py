@@ -7,6 +7,7 @@ Handles trace files and provides LLM analysis results based on configuration
 
 import argparse
 import asyncio
+import dataclasses
 import json
 import os
 import sys
@@ -22,12 +23,13 @@ from .analysis_runner_mixins import UnifiedIssueFilterMixin, ReportGeneratorMixi
 from .base_analyzer import BaseAnalyzer
 from .directory_classifier import DirectoryClassifier
 from .token_tracker import TokenTracker
-from ..issue_filter import TraceRelevanceFilter, create_unified_filter
+from ..issue_filter import create_unified_filter
 from ..core.constants import DEFAULT_MAX_TOKENS, PROCESSED_OUTPUT_DIR, DEFAULT_LLM_MODEL, DEFAULT_LLM_API_END_POINT, TRACE_ANALYZER_DEFAULT_WORKERS, LLM_PROVIDER_RATE_LIMIT, LLM_PROVIDER_RATE_WINDOW_SECONDS
 from ..core.lang_util.ast_call_graph_parser import ASTCallGraphParser
 from ..core.trace_util.trace_analysis_prompt_builder import TraceAnalysisPromptBuilder
 from ..core.trace_util.trace_result_repository import TraceAnalysisResultRepository
 from ..core.trace_util.file_name_extractor_from_trace import FileNameExtractorFromTrace
+from ..llm import bounded_gather
 from ..orchestration import (
     AnalysisContext,
     AnalysisSession,
@@ -43,6 +45,8 @@ from ..utils.issue_organizer_util import organize_issues_complete
 from ..utils.config_util import ConfigValidationError, load_config_tolerant, get_api_key_from_config, get_llm_provider_type
 from ..utils.file_util import get_artifacts_temp_subdir_path, read_json_file
 from ..core.errors import AnalyzerErrorCode, AnalysisResult
+from ..core.exceptions import HindsightError, AnalysisError
+from .entrypoint_errors import AnalyzerResultError
 from ..utils.log_util import setup_default_logging
 from ..utils.output_directory_provider import get_output_directory_provider
 
@@ -471,35 +475,23 @@ class TraceAnalysisRunner(UnifiedIssueFilterMixin, ReportGeneratorMixin, Analysi
             return 0, 0
 
         # Pre-generate prompt content sequentially (prompt_builder is not thread-safe).
+        # File-path extraction (an LLM call per trace) happens later, inside
+        # `_run_trace_pipeline_async`, concurrently on the session's shared
+        # client — see the `FileNameExtractorFromTrace` pre-pass there.
         work_items: List[TraceWork] = []
-        file_name_extractor = None
-        try:
-            file_name_extractor = FileNameExtractorFromTrace(
-                config=self.config, repo_path=self.repo_path
-            )
-        except Exception as e:  # noqa: BLE001
-            self.logger.warning(f"FileNameExtractorFromTrace initialization failed: {e}")
-
         for callstack_index, callstack, callstack_text in to_analyze:
             trace_id = f"trace_{callstack_index+1:04d}"
             prompt_content, callstack_data = prompt_builder.create_context_for(
                 callstack=callstack,
                 prompt_filename=f"{trace_id}.txt"
             )
-            extracted_paths: Tuple[str, ...] = ()
-            if file_name_extractor is not None:
-                try:
-                    paths = file_name_extractor.get_all_file_paths(prompt_content) or []
-                    extracted_paths = tuple(p for p in paths if p)
-                except Exception as e:  # noqa: BLE001
-                    self.logger.warning(f"File-path extraction failed for {trace_id}: {e}")
             work_items.append(
                 TraceWork(
                     callstack_index=callstack_index,
                     callstack=tuple(callstack) if callstack else (),
                     prompt_content=prompt_content,
                     callstack_data=callstack_data,
-                    extracted_file_paths=extracted_paths,
+                    extracted_file_paths=(),
                     callstack_text=callstack_text,
                     trace_id=trace_id,
                 )
@@ -582,6 +574,7 @@ class TraceAnalysisRunner(UnifiedIssueFilterMixin, ReportGeneratorMixin, Analysi
             analyzer_name="trace_analysis",
             knowledge_subject="trace",
         ) as session:
+            work_items = await self._extract_trace_file_paths(session, analysis_ctx, work_items)
             pipeline = TracePipeline(
                 session,
                 publish_callback=_publish,
@@ -589,6 +582,53 @@ class TraceAnalysisRunner(UnifiedIssueFilterMixin, ReportGeneratorMixin, Analysi
                 token_callback=_token_relay,
             )
             return await pipeline.analyze_traces(work_items)
+
+    async def _extract_trace_file_paths(
+        self,
+        session: AnalysisSession,
+        analysis_ctx: AnalysisContext,
+        work_items: List["TraceWork"],
+    ) -> List["TraceWork"]:
+        """Run the `FileNameExtractorFromTrace` pre-pass concurrently on the
+        session's shared client, one `aget_all_file_paths` call per trace,
+        bounded the same way the main analysis stages are.
+
+        Replaces the legacy per-trace sequential pre-pass that ran before the
+        session (and its single pooled `httpx.AsyncClient`) existed, each
+        call spinning up its own client via `one_shot_text_sync`.
+        """
+        if not work_items:
+            return work_items
+
+        try:
+            file_name_extractor = await asyncio.to_thread(
+                FileNameExtractorFromTrace, config=self.config, repo_path=self.repo_path
+            )
+        except Exception as e:  # noqa: BLE001
+            self.logger.warning(f"FileNameExtractorFromTrace initialization failed: {e}")
+            return work_items
+
+        async def _extract_for(work: TraceWork) -> TraceWork:
+            try:
+                paths = await file_name_extractor.aget_all_file_paths(
+                    work.prompt_content, llm=session.llm
+                ) or []
+                extracted_paths: Tuple[str, ...] = tuple(p for p in paths if p)
+            except Exception as e:  # noqa: BLE001
+                self.logger.warning(f"File-path extraction failed for {work.trace_id}: {e}")
+                extracted_paths = ()
+            return dataclasses.replace(work, extracted_file_paths=extracted_paths)
+
+        outcomes = await bounded_gather(
+            work_items,
+            _extract_for,
+            max_concurrency=analysis_ctx.max_workers,
+            rate_limiter=session.rate_limiter,
+        )
+        return [
+            outcome.result if outcome.ok and outcome.result is not None else work
+            for work, outcome in zip(work_items, outcomes)
+        ]
 
     def _cache_check_sync(self, work: "TraceWork") -> bool:
         """Sync cache lookup invoked from `_cache_check` in a worker thread.
@@ -747,28 +787,24 @@ class TraceAnalysisRunner(UnifiedIssueFilterMixin, ReportGeneratorMixin, Analysi
                     artifacts_dir = output_provider.get_repo_artifacts_dir()
                     
                     # Initialize deduper with artifacts directory
-                    deduper = IssueDeduper(
+                    with IssueDeduper(
                         artifacts_dir=artifacts_dir,
                         analyzer_type="trace_analysis",
                         threshold=config.get('dedupe_threshold', 0.85)
-                    )
-                    
-                    original_count = len(all_issues)
-                    all_issues = deduper.dedupe(all_issues)
-                    
-                    dedupe_stats = deduper.get_stats()
-                    self.logger.info(
-                        f"Deduplication: {dedupe_stats['total_input']} issues -> "
-                        f"{dedupe_stats['unique_output']} unique "
-                        f"({dedupe_stats['duplicates_removed']} duplicates removed: "
-                        f"{dedupe_stats['exact_matches']} exact, "
-                        f"{dedupe_stats['semantic_matches']} semantic)"
-                    )
-                    self.logger.info(f"Vector DB stored at: {dedupe_stats['db_path']}")
-                    
-                    # Cleanup deduper resources
-                    deduper.cleanup()
-                    
+                    ) as deduper:
+                        original_count = len(all_issues)
+                        all_issues = deduper.dedupe(all_issues)
+
+                        dedupe_stats = deduper.get_stats()
+                        self.logger.info(
+                            f"Deduplication: {dedupe_stats['total_input']} issues -> "
+                            f"{dedupe_stats['unique_output']} unique "
+                            f"({dedupe_stats['duplicates_removed']} duplicates removed: "
+                            f"{dedupe_stats['exact_matches']} exact, "
+                            f"{dedupe_stats['semantic_matches']} semantic)"
+                        )
+                        self.logger.info(f"Vector DB stored at: {dedupe_stats['db_path']}")
+
                 except Exception as e:
                     self.logger.warning(f"Issue deduplication failed, continuing with all issues: {e}")
 
@@ -904,60 +940,58 @@ class TraceAnalysisRunner(UnifiedIssueFilterMixin, ReportGeneratorMixin, Analysi
         from hindsight.dedupers.issue_tracking_deduper.issue_tracking_deduper.deduper.issue import Issue
 
         vector_store = VectorStore(db_path=str(vector_db_dir))
-        if vector_store.count() == 0:
-            self.logger.warning("Vector DB is empty after ingestion, skipping radar matching")
-            vector_store.close()
-            return all_issues
+        with vector_store:
+            if vector_store.count() == 0:
+                self.logger.warning("Vector DB is empty after ingestion, skipping radar matching")
+                return all_issues
 
-        embedding_generator = EmbeddingGenerator()
-        matcher = HybridMatcher(
-            vector_store=vector_store,
-            embedding_generator=embedding_generator,
-        )
-
-        issues_with_matches = 0
-        total_matches = 0
-
-        for idx, issue_dict in enumerate(all_issues):
-            key_parts = [
-                issue_dict.get('issue', ''),
-                issue_dict.get('file_path', ''),
-                issue_dict.get('function_name', ''),
-                str(issue_dict.get('lines', ''))
-            ]
-            issue_id = f"trace_{idx}_{hashlib.md5('|'.join(key_parts).encode()).hexdigest()[:8]}"
-
-            deduper_issue = Issue(
-                id=issue_id,
-                title=issue_dict.get('issue', ''),
-                description=issue_dict.get('description', issue_dict.get('issue', '')),
-                file_path=issue_dict.get('file_path'),
-                function_name=issue_dict.get('function_name'),
-                severity=issue_dict.get('severity'),
-                category=issue_dict.get('category'),
+            embedding_generator = EmbeddingGenerator()
+            matcher = HybridMatcher(
+                vector_store=vector_store,
+                embedding_generator=embedding_generator,
             )
 
-            matches = matcher.find_matches(deduper_issue)
+            issues_with_matches = 0
+            total_matches = 0
 
-            if matches:
-                issues_with_matches += 1
-                total_matches += len(matches)
-                issue_dict['radar_matches'] = [
-                    {
-                        'issueId': m.issue_id,
-                        'issueUrl': m.issue_url,
-                        'issueTitle': m.issue_title,
-                        'hybridScore': m.hybrid_percentage,
-                        'confidenceLevel': m.confidence_level,
-                        'filePathScore': m.file_path_percentage,
-                        'functionNameScore': m.function_name_percentage,
-                        'cosineScore': m.cosine_similarity_percentage,
-                        'matchReasons': m.match_reasons,
-                    }
-                    for m in matches
+            for idx, issue_dict in enumerate(all_issues):
+                key_parts = [
+                    issue_dict.get('issue', ''),
+                    issue_dict.get('file_path', ''),
+                    issue_dict.get('function_name', ''),
+                    str(issue_dict.get('lines', ''))
                 ]
+                issue_id = f"trace_{idx}_{hashlib.md5('|'.join(key_parts).encode()).hexdigest()[:8]}"
 
-        vector_store.close()
+                deduper_issue = Issue(
+                    id=issue_id,
+                    title=issue_dict.get('issue', ''),
+                    description=issue_dict.get('description', issue_dict.get('issue', '')),
+                    file_path=issue_dict.get('file_path'),
+                    function_name=issue_dict.get('function_name'),
+                    severity=issue_dict.get('severity'),
+                    category=issue_dict.get('category'),
+                )
+
+                matches = matcher.find_matches(deduper_issue)
+
+                if matches:
+                    issues_with_matches += 1
+                    total_matches += len(matches)
+                    issue_dict['radar_matches'] = [
+                        {
+                            'issueId': m.issue_id,
+                            'issueUrl': m.issue_url,
+                            'issueTitle': m.issue_title,
+                            'hybridScore': m.hybrid_percentage,
+                            'confidenceLevel': m.confidence_level,
+                            'filePathScore': m.file_path_percentage,
+                            'functionNameScore': m.function_name_percentage,
+                            'cosineScore': m.cosine_similarity_percentage,
+                            'matchReasons': m.match_reasons,
+                        }
+                        for m in matches
+                    ]
 
         self.logger.info(
             f"Radar deduplication complete: {issues_with_matches}/{len(all_issues)} issues "
@@ -1210,16 +1244,13 @@ class TraceAnalysisRunner(UnifiedIssueFilterMixin, ReportGeneratorMixin, Analysi
         except ConfigValidationError as e:
             error_code = AnalyzerErrorCode.ERROR_ANALYSIS_INVALID_CONFIG
             self.logger.error(f"[{error_code.value}] Configuration validation failed: {e}")
-            print(f"\n❌ Analysis failed with error code: {error_code.value}")
-            print(f"Error: {e}")
-            sys.exit(1)
+            raise AnalyzerResultError(error_code, f"Configuration validation failed: {e}") from e
+        except HindsightError:
+            raise
         except Exception as e:
             error_code = AnalyzerErrorCode.ERROR_INTERNAL_UNKNOWN
             self.logger.error(f"[{error_code.value}] Unexpected error: {e}")
-            print(f"\n❌ Analysis failed with error code: {error_code.value}")
-            print(f"Error: {e}")
-            traceback.print_exc()
-            sys.exit(1)
+            raise AnalyzerResultError(error_code, f"Unexpected error: {e}") from e
         finally:
             # Skip analytics session end - using centralized TokenTracker instead
             # self._end_analytics_session()
@@ -1332,16 +1363,26 @@ def main():
             sys.exit(1)
 
         # Run the full trace analysis pipeline
-        runner.run(
-            config_file=args.config,
-            repo_path=args.repo,
-            hotspot_file=args.hotspot,
-            out_dir=args.out_dir,
-            num_traces_to_analyze=args.num_traces_to_analyze,
-            batch_index=args.batch_index,
-            issue_dedupe_keyword=args.issue_dedupe,
-            max_analysis_workers=args.max_analysis_workers,
-        )
+        try:
+            runner.run(
+                config_file=args.config,
+                repo_path=args.repo,
+                hotspot_file=args.hotspot,
+                out_dir=args.out_dir,
+                num_traces_to_analyze=args.num_traces_to_analyze,
+                batch_index=args.batch_index,
+                issue_dedupe_keyword=args.issue_dedupe,
+                max_analysis_workers=args.max_analysis_workers,
+            )
+        except HindsightError as e:
+            if isinstance(e, AnalyzerResultError):
+                print(f"\n❌ Analysis failed with error code: {e.error_code.value}")
+                print(f"Error: {e}")
+            else:
+                print(f"\n❌ Analysis failed: {type(e).__name__}")
+                print(f"Error: {e}")
+                traceback.print_exc()
+            sys.exit(1)
 
     # Print token usage summary after analysis
     if runner.get_token_tracker():

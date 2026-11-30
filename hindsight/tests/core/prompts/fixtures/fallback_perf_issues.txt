@@ -1,0 +1,16 @@
+CRITICAL: Your previous response did not contain a valid performance issues array.
+
+You MUST respond with ONLY a valid JSON ARRAY of performance-issue objects (dicts). If no performance issues are found, return exactly `[]`.
+
+### Required schema (each item)
+```json
+{
+  "file_path": "string", "function_name": "string", "line_number": "string",
+  "severity": "string — high | medium | low",
+  "issue": "string", "description": "string", "suggestion": "string",
+  "category": "string — e.g. allocation | io | sync | loop | cache",
+  "issueType": "string"
+}
+```
+
+Your response MUST start with `[` and end with `]`. Return JSON ONLY.

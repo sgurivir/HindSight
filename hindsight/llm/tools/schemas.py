@@ -1,23 +1,33 @@
 """Tool schemas — single source of truth for tool parameters.
 
-The TOOL_DEFINITIONS dict + helpers are preserved verbatim from the legacy
+The TOOL_DEFINITIONS dict is preserved verbatim from the legacy
 `hindsight.core.llm.tools.tool_definitions` so the JSON-embedded tool protocol
 the model already knows continues to work without prompt changes.
+
+A pydantic model is generated per tool from TOOL_DEFINITIONS at import time
+(`_build_tool_model`): required/optional fields, primitive types, `enum`
+choices, defaults, and parameter aliases (via `AliasChoices`) all come
+straight from the definition, so the generated model and the definition can
+never drift apart.
 
 Public API:
   TOOL_DEFINITIONS               — the dict
   get_tool_definition(name)      — fetch one
   get_parameter_aliases(name)    — fetch aliases for one tool
-  normalize_parameters(name, p)  — rename aliases to canonical
-  validate_tool_parameters(...)  — type & required-field check
-  get_openai_function_schema(n)  — OpenAI-style schema for one tool
-  get_all_openai_function_schemas() — all of them
+  get_tool_model(name)           — the generated pydantic model for one tool
+  validate_tool_arguments(...)   — validate + normalize a call's arguments
   get_tool_names()               — list of tool names
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple, Type
+
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError, create_model
+
+from hindsight.utils.log_util import get_logger
+
+logger = get_logger(__name__)
 
 
 TOOL_DEFINITIONS: Dict[str, Dict[str, Any]] = {
@@ -203,79 +213,126 @@ def get_parameter_aliases(tool_name: str) -> Dict[str, str]:
     return TOOL_DEFINITIONS.get(tool_name, {}).get("aliases", {})
 
 
-def normalize_parameters(tool_name: str, params: Dict[str, Any]) -> Dict[str, Any]:
-    """Rename alias keys to their canonical form (e.g. `file_path` → `path`).
-
-    Unknown keys pass through unchanged so callers can include extra context
-    fields like `reason` that aren't aliased.
-    """
-    aliases = get_parameter_aliases(tool_name)
-    return {aliases.get(k, k): v for k, v in params.items()}
-
-
-def validate_tool_parameters(tool_name: str, params: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
-    """Check that required params are present and have the right primitive type.
-
-    Returns (True, None) on success, (False, error_message) otherwise.
-    """
-    tool_def = TOOL_DEFINITIONS.get(tool_name)
-    if not tool_def:
-        return False, f"Unknown tool: {tool_name}"
-
-    normalized = normalize_parameters(tool_name, params)
-    for param_name, param_def in tool_def["parameters"].items():
-        if not param_def.get("required", False):
-            continue
-        if param_name not in normalized:
-            return False, f"Missing required parameter: {param_name}"
-        value = normalized[param_name]
-        expected = param_def["type"]
-        if expected == "string" and not isinstance(value, str):
-            return False, f"Parameter '{param_name}' must be a string"
-        if expected == "integer" and not isinstance(value, int):
-            return False, f"Parameter '{param_name}' must be an integer"
-        if expected == "number" and not isinstance(value, (int, float)):
-            return False, f"Parameter '{param_name}' must be a number"
-        if expected == "array" and not isinstance(value, list):
-            return False, f"Parameter '{param_name}' must be an array"
-    return True, None
-
-
-def get_openai_function_schema(tool_name: str) -> Optional[Dict[str, Any]]:
-    tool_def = TOOL_DEFINITIONS.get(tool_name)
-    if not tool_def:
-        return None
-
-    properties: dict[str, Any] = {}
-    required: list[str] = []
-    for param_name, param_def in tool_def["parameters"].items():
-        param_schema: dict[str, Any] = {
-            "type": param_def["type"],
-            "description": param_def["description"],
-        }
-        if param_def["type"] == "array" and "items" in param_def:
-            param_schema["items"] = param_def["items"]
-        properties[param_name] = param_schema
-        if param_def.get("required", False):
-            required.append(param_name)
-
-    return {
-        "type": "function",
-        "function": {
-            "name": tool_name,
-            "description": tool_def["description"],
-            "parameters": {
-                "type": "object",
-                "properties": properties,
-                "required": required,
-            },
-        },
-    }
-
-
-def get_all_openai_function_schemas() -> List[Dict[str, Any]]:
-    return [schema for name in TOOL_DEFINITIONS if (schema := get_openai_function_schema(name)) is not None]
-
-
 def get_tool_names() -> List[str]:
     return list(TOOL_DEFINITIONS.keys())
+
+
+# ----------------------------------------------------------------------
+# Pydantic model generation — one model per tool, built from TOOL_DEFINITIONS
+# ----------------------------------------------------------------------
+
+_PRIMITIVE_TYPES: Dict[str, Any] = {
+    "string": str,
+    "integer": int,
+    "number": float,
+    "boolean": bool,
+}
+
+# Pydantic error `type` → legacy-style, LLM-readable phrasing. Falls back to
+# the raw pydantic message for anything not listed here.
+_ERROR_TYPE_MESSAGES: Dict[str, str] = {
+    "missing": "Missing required parameter: {loc}",
+    "string_type": "Parameter '{loc}' must be a string",
+    "int_type": "Parameter '{loc}' must be an integer",
+    "int_parsing": "Parameter '{loc}' must be an integer",
+    "float_type": "Parameter '{loc}' must be a number",
+    "float_parsing": "Parameter '{loc}' must be a number",
+    "bool_type": "Parameter '{loc}' must be a boolean",
+    "bool_parsing": "Parameter '{loc}' must be a boolean",
+    "list_type": "Parameter '{loc}' must be an array",
+}
+
+
+def _field_type(param_def: Dict[str, Any]) -> Any:
+    """Map one TOOL_DEFINITIONS parameter entry to a Python/pydantic type."""
+    if "enum" in param_def:
+        return Literal[tuple(param_def["enum"])]  # type: ignore[valid-type]
+    if param_def["type"] == "array":
+        item_type = _PRIMITIVE_TYPES.get((param_def.get("items") or {}).get("type", "string"), str)
+        return List[item_type]
+    return _PRIMITIVE_TYPES.get(param_def["type"], Any)
+
+
+def _build_tool_model(tool_name: str, tool_def: Dict[str, Any]) -> Type[BaseModel]:
+    """Generate a pydantic model for one tool's arguments.
+
+    Required-ness, primitive types, `enum` choices, and `default` values come
+    straight from the parameter definition. Aliases (`aliases` in the tool
+    definition) become `AliasChoices` on the canonical field so either name
+    validates. Unknown keys are ignored (`extra="ignore"`) — `validate_tool_arguments`
+    logs them at debug level.
+    """
+    aliases_by_canonical: Dict[str, List[str]] = {}
+    for alias, canonical in tool_def.get("aliases", {}).items():
+        aliases_by_canonical.setdefault(canonical, []).append(alias)
+
+    fields: Dict[str, Tuple[Any, Any]] = {}
+    for param_name, param_def in tool_def["parameters"].items():
+        py_type = _field_type(param_def)
+        required = param_def.get("required", False)
+        default = ... if required else param_def.get("default", None)
+        if not required:
+            py_type = Optional[py_type]
+        choices = AliasChoices(param_name, *aliases_by_canonical.get(param_name, []))
+        fields[param_name] = (
+            py_type,
+            Field(default=default, validation_alias=choices, description=param_def.get("description", "")),
+        )
+
+    model_name = f"{tool_name[0].upper()}{tool_name[1:]}Args"
+    return create_model(model_name, __config__=ConfigDict(extra="ignore"), **fields)
+
+
+_TOOL_MODELS: Dict[str, Type[BaseModel]] = {
+    name: _build_tool_model(name, definition) for name, definition in TOOL_DEFINITIONS.items()
+}
+
+
+def get_tool_model(tool_name: str) -> Optional[Type[BaseModel]]:
+    """Return the generated pydantic model for `tool_name`, or `None` if unknown."""
+    return _TOOL_MODELS.get(tool_name)
+
+
+def _known_keys(tool_name: str) -> set[str]:
+    tool_def = TOOL_DEFINITIONS.get(tool_name, {})
+    keys = set(tool_def.get("parameters", {}))
+    keys.update(tool_def.get("aliases", {}))
+    return keys
+
+
+def _describe_validation_error(exc: ValidationError) -> str:
+    """Render a pydantic `ValidationError` as a short, LLM-readable message."""
+    parts: List[str] = []
+    for error in exc.errors():
+        loc = ".".join(str(p) for p in error["loc"]) or "value"
+        template = _ERROR_TYPE_MESSAGES.get(error["type"])
+        parts.append(template.format(loc=loc) if template else f"Parameter '{loc}': {error['msg']}")
+    return "; ".join(parts) if parts else str(exc)
+
+
+def validate_tool_arguments(tool_name: str, params: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Validate and normalize a tool call's arguments against its generated model.
+
+    Returns `(normalized_args, None)` on success — `normalized_args` is keyed
+    by canonical parameter name with aliases already resolved and defaults
+    applied. Returns `(None, message)` on failure, where `message` is a
+    short, readable summary of the pydantic `ValidationError` meant to be fed
+    back to the LLM so it can self-correct.
+
+    Unknown keys are dropped by the model (`extra="ignore"`) but logged here
+    at debug level so they stay visible without changing behavior.
+    """
+    model = _TOOL_MODELS.get(tool_name)
+    if model is None:
+        return None, f"Unknown tool: {tool_name}"
+
+    if isinstance(params, dict):
+        unknown = sorted(set(params) - _known_keys(tool_name))
+        if unknown:
+            logger.debug(f"[{tool_name}] Ignoring unknown parameter(s): {', '.join(unknown)}")
+
+    try:
+        instance = model.model_validate(params)
+    except ValidationError as exc:
+        return None, _describe_validation_error(exc)
+    return instance.model_dump(exclude_none=True), None

@@ -5,27 +5,42 @@
 import json
 import logging
 import os
+import queue
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
-from typing import Dict, List, Any, Set
+from typing import Dict, List, Any, Optional, Set
 
 logger = logging.getLogger(__name__)
+
+# How long to wait for the out-of-process AST worker before killing it and
+# treating the run as failed. A hung clang worker should not hang the caller
+# indefinitely.
+DEFAULT_AST_SUBPROCESS_TIMEOUT_SECONDS = 3600
 
 class ASTProcessManager:
     """
     Manages out-of-process AST generation to reduce memory consumption.
-    
+
     This class provides the same interface as the original ast_util.py methods
     but runs AST generation in separate processes, allowing the main process
     to reclaim memory after each language analysis completes.
     """
-    
-    def __init__(self):
-        """Initialize the AST Process Manager."""
+
+    def __init__(self, subprocess_timeout_seconds: float = DEFAULT_AST_SUBPROCESS_TIMEOUT_SECONDS):
+        """Initialize the AST Process Manager.
+
+        Args:
+            subprocess_timeout_seconds: Deadline for the AST worker subprocess.
+                Configurable so tests can use a small value against a fake
+                worker that never exits.
+        """
         self.temp_dir = None
-        
+        self._subprocess_timeout_seconds = subprocess_timeout_seconds
+
     def __enter__(self):
         """Context manager entry - create temporary directory for communication."""
         self.temp_dir = tempfile.mkdtemp(prefix="ast_process_")
@@ -231,85 +246,93 @@ class ASTProcessManager:
     
     def _execute_ast_subprocess(self, config_file: str) -> bool:
         """
-        Execute the AST generation subprocess with real-time log streaming.
-        
+        Execute the AST generation subprocess with real-time log streaming,
+        enforcing a real deadline even while the worker produces no output.
+
+        Reading `process.stdout` happens on a daemon thread that feeds a
+        queue; the main loop polls that queue against `time.monotonic()` so
+        a worker that never writes and never exits is still killed at the
+        deadline instead of hanging `process.wait()` forever.
+
         Args:
             config_file: Path to the JSON configuration file
-            
+
         Returns:
             bool: True if subprocess completed successfully
         """
-        # Get the path to the AST worker script
         worker_script = Path(__file__).parent / "ast_worker.py"
-        
-        # Prepare the command
-        cmd = [
-            sys.executable,
-            str(worker_script),
-            config_file
-        ]
-        
+        cmd = [sys.executable, str(worker_script), config_file]
+
         logger.info(f"Executing AST subprocess: {' '.join(cmd)}")
-        
+
+        deadline = time.monotonic() + self._subprocess_timeout_seconds
+        output_queue: "queue.Queue[Optional[str]]" = queue.Queue()
+
+        def pump_output(stream) -> None:
+            for line in iter(stream.readline, ''):
+                output_queue.put(line)
+            output_queue.put(None)  # sentinel: stream closed
+
         try:
-            # Start the subprocess with streaming output
-            process = subprocess.Popen(
+            process_handle = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,  # Merge stderr into stdout for unified streaming
                 text=True,
                 bufsize=1,  # Line buffered
-                universal_newlines=True
             )
-            
-            # Stream output in real-time
-            stdout_lines = []
-            while True:
-                output = process.stdout.readline()
-                if output == '' and process.poll() is not None:
-                    break
-                if output:
-                    # Strip newline and log immediately
-                    line = output.strip()
-                    stdout_lines.append(line)
-                    # Log with AST subprocess prefix for clarity
-                    logger.info(f"AST subprocess: {line}")
-            
-            # Wait for process to complete and get return code
-            return_code = process.wait(timeout=3600)  # 1 hour timeout
-            
-            if return_code != 0:
-                logger.error(f"AST subprocess failed with return code {return_code}")
-                # Log any remaining output
-                remaining_output = process.stdout.read()
-                if remaining_output:
-                    for line in remaining_output.strip().split('\n'):
-                        if line:
-                            logger.error(f"AST subprocess (final): {line}")
-                return False
-            
-            logger.info("AST subprocess completed successfully")
-            return True
-            
-        except subprocess.TimeoutExpired:
-            logger.error("AST subprocess timed out after 1 hour")
-            # Kill the process if it's still running
-            try:
-                process.kill()
-                process.wait()
-            except:
-                pass
+        except OSError as exc:
+            logger.warning(f"Failed to start AST subprocess: {exc}")
             return False
-        except Exception as e:
-            logger.error(f"Failed to execute AST subprocess: {e}")
-            # Kill the process if it's still running
+
+        with process_handle as process:
+            reader_thread = threading.Thread(target=pump_output, args=(process.stdout,), daemon=True)
+            reader_thread.start()
             try:
-                if 'process' in locals():
+                timed_out = False
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    try:
+                        line = output_queue.get(timeout=min(remaining, 1.0))
+                    except queue.Empty:
+                        continue
+                    if line is None:
+                        break
+                    logger.info(f"AST subprocess: {line.rstrip()}")
+
+                if timed_out:
+                    logger.error(
+                        f"AST subprocess timed out after {self._subprocess_timeout_seconds}s"
+                    )
+                    return False
+
+                try:
+                    return_code = process.wait(timeout=max(0.0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    logger.error(
+                        f"AST subprocess timed out after {self._subprocess_timeout_seconds}s"
+                    )
+                    return False
+
+                if return_code != 0:
+                    logger.error(f"AST subprocess failed with return code {return_code}")
+                    return False
+
+                logger.info("AST subprocess completed successfully")
+                return True
+            finally:
+                # Kill and reap the child on any exit path — timeout, normal
+                # return, or an exception (including KeyboardInterrupt) — so
+                # it is never left orphaned.
+                if process.poll() is None:
                     process.kill()
-                    process.wait()
-            except:
-                pass
-            return False
+                    try:
+                        process.wait()
+                    except OSError as exc:
+                        logger.warning(f"Failed to reap killed AST subprocess: {exc}")
     
     def _validate_ast_results(self, result_file: str, config: Dict[str, Any]) -> None:
         """
@@ -353,11 +376,13 @@ class ASTProcessManager:
         logger.info("AST result validation completed successfully")
 
 
-def create_ast_process_manager() -> ASTProcessManager:
+def create_ast_process_manager(
+    subprocess_timeout_seconds: float = DEFAULT_AST_SUBPROCESS_TIMEOUT_SECONDS,
+) -> ASTProcessManager:
     """
     Factory function to create an AST Process Manager.
-    
+
     Returns:
         ASTProcessManager instance
     """
-    return ASTProcessManager()
+    return ASTProcessManager(subprocess_timeout_seconds=subprocess_timeout_seconds)

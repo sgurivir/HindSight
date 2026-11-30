@@ -221,8 +221,8 @@ def check_repoiq_libclang():
             if 'site-packages/clang/native' in lib_path:
                 print("  ✓ Using pip-installed libclang")
                 try:
-                    import pkg_resources
-                    clang_version = pkg_resources.get_distribution('libclang').version
+                    from importlib.metadata import version
+                    clang_version = version('libclang')
                     print(f"  Pip package version: {clang_version}")
                 except:
                     pass

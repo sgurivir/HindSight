@@ -1,0 +1,1 @@
+{"results": [{"file_path": "src/Utils.swift", "issue": "Division by zero", "severity": "high", "category": "logicBug"}]}

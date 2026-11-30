@@ -23,15 +23,16 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import os
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from hindsight.llm import (
     IterativeRunner,
+    bounded_gather,
     stage_call_tree_diff,
     stage_da_diff_context,
     stage_db_diff_analysis,
@@ -47,12 +48,11 @@ from .events import (
     RunStartedEvent,
 )
 from .prior_knowledge import (
-    format_prior_knowledge_for_function,
-    format_prior_knowledge_for_functions,
+    aformat_prior_knowledge_for_function,
+    aformat_prior_knowledge_for_functions,
 )
 from .result_sink import AsyncResultSink
 from .session import AnalysisSession
-from .worker import bounded_gather
 
 logger = get_logger(__name__)
 
@@ -63,7 +63,11 @@ logger = get_logger(__name__)
 _DIFF_CONTEXT_PROMPT_FILE = "diffContextCollectionProcess.md"
 _DIFF_ANALYSIS_PROMPT_FILE = "diffAnalysisProcess.md"
 
-# Re-used hook shapes from pipeline_code.
+# Re-used hook shapes from pipeline_code: a sync callable (tests), an async
+# callable with the same signature, or an object exposing
+# `afilter_issues(issues, function_context, *, llm, rate_limiter)` (e.g.
+# `UnifiedIssueFilter`) — `_apply_issue_filter` dispatches on which shape it
+# got, preferring the async path so the session's shared client is reused.
 IssueFilter = Callable[[List[Dict[str, Any]], Optional[str]], List[Dict[str, Any]]]
 TokenCallback = Callable[[int, int], None]
 
@@ -402,7 +406,7 @@ class DiffPipeline:
 
         # Hydrate with prior knowledge for every node in the diff tree —
         # capped internally at 12 entries.
-        prior_block = format_prior_knowledge_for_functions(
+        prior_block = await aformat_prior_knowledge_for_functions(
             self.session.knowledge_store,
             subject="diff",
             functions=_iter_diff_tree_node_identities(tree_dict),
@@ -421,13 +425,13 @@ class DiffPipeline:
             token_callback=self._token_usage_relay(),
         )
 
-        if outcome.error or outcome.text is None:
+        if outcome.error or outcome.value is None:
             logger.warning(
                 f"Diff call-tree stage failed for {root_name} "
                 f"(error={outcome.error}, iterations={outcome.iterations})"
             )
             return None
-        return self._parse_issue_list(outcome.text)
+        return self._parse_issue_list(outcome.value)
 
     # ------------------------------------------------------------------
     # Public API — top-level fan-out (per function)
@@ -817,14 +821,14 @@ class DiffPipeline:
         primary_name = prompt_data.get("function") or ""
         primary_file = prompt_data.get("file_path") or ""
         primary_checksum = prompt_data.get("function_checksum")
-        primary_block = format_prior_knowledge_for_function(
+        primary_block = await aformat_prior_knowledge_for_function(
             self.session.knowledge_store,
             subject="diff",
             function_name=primary_name,
             file_path=primary_file or None,
             function_checksum=primary_checksum,
         )
-        callee_block = format_prior_knowledge_for_functions(
+        callee_block = await aformat_prior_knowledge_for_functions(
             self.session.knowledge_store,
             subject="diff",
             functions=_iter_diff_callee_identities(prompt_data),
@@ -851,13 +855,13 @@ class DiffPipeline:
             token_callback=self._token_usage_relay(),
         )
 
-        if outcome.error or outcome.text is None:
+        if outcome.error or outcome.value is None:
             logger.warning(
                 f"Stage Da failed (error={outcome.error}, iterations={outcome.iterations})"
             )
             return None
 
-        bundle = self._parse_context_bundle(outcome.text)
+        bundle = self._parse_context_bundle(outcome.value)
         if bundle is None:
             return None
         await self._save_bundle(bundle, bundle_checksum)
@@ -880,14 +884,14 @@ class DiffPipeline:
         # function AND every callee the Da bundle mentions. Cross-cutting
         # invariants live only in the KB and would otherwise force Db to
         # re-issue `lookup_knowledge` to see them.
-        primary_block = format_prior_knowledge_for_function(
+        primary_block = await aformat_prior_knowledge_for_function(
             self.session.knowledge_store,
             subject="diff",
             function_name=function_name,
             file_path=file_path or None,
             function_checksum=None,
         )
-        callee_block = format_prior_knowledge_for_functions(
+        callee_block = await aformat_prior_knowledge_for_functions(
             self.session.knowledge_store,
             subject="diff",
             functions=_iter_diff_bundle_callee_identities(bundle),
@@ -896,18 +900,14 @@ class DiffPipeline:
         if prior_blocks:
             system_prompt = system_prompt + "\n\n" + "\n\n".join(prior_blocks)
 
-        user_message_parts = [
-            "## Diff Code for Analysis\n",
-            f"**Function**: `{function_name}` in `{file_path}`\n",
-            "The following diff code contains everything needed for your analysis.\n",
-            "```json",
-            json.dumps(bundle, indent=2, ensure_ascii=False),
-            "```\n",
-            "Analyze the changed lines (marked with +) and return a JSON array of issues.\n",
-            "🔥 CRITICAL: Return ONLY a valid JSON array starting with [ and ending with ]. "
-            "If no issues, return [].",
-        ]
-        user_message = "\n".join(user_message_parts)
+        from ..core.prompts.prompt_files import render_prompt_file
+
+        user_message = render_prompt_file(
+            "diffAnalysisUser.md",
+            function_name=function_name,
+            file_path=file_path,
+            bundle_json=json.dumps(bundle, indent=2, ensure_ascii=False),
+        )
 
         runner = IterativeRunner(
             self.session.llm, conversation_logger=self.session.conversation_logger
@@ -920,12 +920,12 @@ class DiffPipeline:
             token_callback=self._token_usage_relay(),
         )
 
-        if outcome.error or outcome.text is None:
+        if outcome.error or outcome.value is None:
             logger.warning(
                 f"Stage Db failed (error={outcome.error}, iterations={outcome.iterations})"
             )
             return None
-        return self._parse_issue_list(outcome.text)
+        return self._parse_issue_list(outcome.value)
 
     # ------------------------------------------------------------------
     # User-message construction (per-function Stage Da/Db)
@@ -1065,24 +1065,9 @@ class DiffPipeline:
                 parts.append(f"- `{f}` {marker}")
             parts.append("")
 
-        parts.append("## Analysis Instructions")
-        parts.append("")
-        parts.append("1. Focus on the changed lines (marked with + or -)")
-        parts.append("2. Consider how changes affect the function's behavior")
-        parts.append("3. Check if changes are consistent with related functions")
-        parts.append("4. Report issues ONLY on changed lines when possible")
-        parts.append("")
-        parts.append(
-            "🎯 **IMPORTANT**: When reporting line numbers, focus on the actually "
-            "changed lines (lines with + prefix) to ensure your findings can be "
-            "properly commented on in the pull request."
-        )
-        parts.append("")
-        parts.append(
-            "🔥 **CRITICAL JSON OUTPUT REMINDER**: Your final response MUST be a valid "
-            "JSON array starting with `[` and ending with `]`. No markdown, no "
-            "explanatory text - ONLY the JSON array."
-        )
+        from ..core.prompts.prompt_files import read_prompt_file
+
+        parts.append(read_prompt_file("diffContextUser.md"))
         return "\n".join(parts)
 
     # ------------------------------------------------------------------
@@ -1146,49 +1131,40 @@ class DiffPipeline:
     @staticmethod
     def _read_prompt(filename: str) -> str:
         """Read a prompt .md file from `hindsight/core/prompts/`."""
-        prompts_dir = Path(__file__).resolve().parent.parent / "core" / "prompts"
-        return (prompts_dir / filename).read_text(encoding="utf-8")
+        from ..core.prompts.prompt_files import read_prompt_file
+
+        return read_prompt_file(filename)
 
     # ------------------------------------------------------------------
     # LLM-output parsing
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _parse_context_bundle(text: str) -> Optional[Dict[str, Any]]:
-        """Stage Da output should be a dict. Soft-parse with array unwrap."""
-        try:
-            value = json.loads(text)
-        except json.JSONDecodeError as exc:
-            logger.warning(f"Stage Da JSON decode failed: {exc}")
-            return None
-        if isinstance(value, list):
-            candidate = next(
-                (b for b in value if isinstance(b, dict) and (
-                    "changed_functions" in b or "primary_function" in b
-                )),
-                None,
-            )
-            return candidate
-        if not isinstance(value, dict):
-            logger.warning(f"Stage Da returned unexpected type {type(value).__name__}")
-            return None
-        return value
+    def _parse_context_bundle(outcome_value: Any) -> Optional[Dict[str, Any]]:
+        """Read Stage Da's already-validated bundle.
+
+        `IterativeRunner` validates against `ContextBundle` (Phase 3.2) and
+        retries internally on a malformed response, so by the time it returns
+        successfully `outcome_value` is already a dict with `primary_function`
+        or `changed_functions`. `outcome_value` is the model's raw text only
+        when the runner exhausted its retries without ever producing a valid
+        bundle — a genuine stage failure, not something to coerce here.
+        """
+        if isinstance(outcome_value, dict):
+            return outcome_value
+        logger.warning(f"Stage Da returned unexpected type {type(outcome_value).__name__}")
+        return None
 
     @staticmethod
-    def _parse_issue_list(text: str) -> List[Dict[str, Any]]:
-        """Parse a Stage Db / diff-call-tree result into a list of issue dicts."""
-        try:
-            value = json.loads(text)
-        except json.JSONDecodeError as exc:
-            logger.warning(f"Diff issue-list JSON decode failed: {exc}")
-            return []
-        if isinstance(value, list):
-            return [i for i in value if isinstance(i, dict)]
-        if isinstance(value, dict):
-            if "results" in value and isinstance(value["results"], list):
-                return [i for i in value["results"] if isinstance(i, dict)]
-            return [value]
+    def _parse_issue_list(outcome_value: Any) -> List[Dict[str, Any]]:
+        """Read a Stage Db / diff-call-tree result: an already-validated,
+        per-item-leniently-filtered list of issue dicts. See
+        `_parse_context_bundle` for the failure case."""
+        if isinstance(outcome_value, list):
+            return outcome_value
+        logger.warning(f"Diff issue-list stage returned unexpected type {type(outcome_value).__name__}")
         return []
+
 
     # ------------------------------------------------------------------
     # Call-tree issue grouping (matches code analyzer's logic + legacy
@@ -1263,6 +1239,19 @@ class DiffPipeline:
         if isinstance(function_context, dict):
             context_str = function_context.get("code")
         try:
+            afilter_issues = getattr(self.issue_filter, "afilter_issues", None)
+            if afilter_issues is not None:
+                # Preferred path: an object (e.g. `UnifiedIssueFilter`) that
+                # can run Level 2/3 on this pipeline's shared session client
+                # instead of a private one spun up via `SyncStageRunner`.
+                return await afilter_issues(
+                    issues,
+                    context_str,
+                    llm=self.session.llm,
+                    rate_limiter=self.session.rate_limiter,
+                )
+            if inspect.iscoroutinefunction(self.issue_filter):
+                return await self.issue_filter(issues, context_str)
             return await asyncio.to_thread(self.issue_filter, issues, context_str)
         except Exception as exc:  # noqa: BLE001 — never fail the run
             logger.warning(f"issue_filter raised; keeping unfiltered: {exc}")

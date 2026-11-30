@@ -1,0 +1,27 @@
+## Diff Call Tree for Analysis
+
+**Root (highest modified function in this chain)**: `main` in `src/main.swift`
+**Nodes in tree**: 5
+**Changed files in commit**: 2
+
+The JSON below contains the call tree (with diff-marked source) and the diff context. Lines beginning with `+ ` were added, `- ` were removed, `  ` are unchanged context. Cite original source line numbers in your output. Nodes without a `source` field are stubs — fetch them with `getFileContentByLines` if you need their body to confirm a defect. Each node's `data_types` lists the types it references, with definition sites (`locations[*].file`, `start_line`, `end_line`) and inline `code` for small types.
+
+```json
+{
+  "root": {
+    "function": "main",
+    "file": "src/main.swift"
+  },
+  "stats": {
+    "node_count": 5
+  },
+  "diff_context": {
+    "all_changed_files": [
+      "a.swift",
+      "b.swift"
+    ]
+  }
+}
+```
+
+Apply the diff-mode rubric (defect must be on a changed line OR reached by changed code, AND must affect an in-tree caller). Return ONLY a JSON array of issue objects. If nothing qualifies, return exactly `[]`.

@@ -267,14 +267,17 @@ class ASTWorker:
                 kotlin_classes_out=kotlin_data_types_out
             )
 
-            # --- Java ---
-            java_symbols, java_graph = self._run_java_analysis(
-                repo=repo,
-                ignore_dirs=ignore_dirs,
-                java_functions_out=java_symbols_out,
-                java_graph_out=java_graph_out,
-                java_classes_out=java_data_types_out
-            )
+            # --- Java --- (DISABLED)
+            # Java analysis is disabled: the tree-sitter Java grammar is no longer
+            # a dependency, so JavaASTUtil cannot build a parser.
+            java_symbols, java_graph = [], []
+            # java_symbols, java_graph = self._run_java_analysis(
+            #     repo=repo,
+            #     ignore_dirs=ignore_dirs,
+            #     java_functions_out=java_symbols_out,
+            #     java_graph_out=java_graph_out,
+            #     java_classes_out=java_data_types_out
+            # )
 
             # --- Go ---
             go_symbols, go_graph = [], []

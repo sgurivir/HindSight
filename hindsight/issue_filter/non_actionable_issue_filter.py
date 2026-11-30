@@ -79,7 +79,7 @@ class NonActionableIssueFilter:
             try:
                 os.makedirs(self.dropped_issues_dir, exist_ok=True)
             except Exception as e:
-                self.logger.error(f"Failed to create dropped issues directory: {e}")
+                self.logger.error(f"Failed to create dropped issues directory: {e}", exc_info=True)
                 self.dropped_issues_dir = None
 
     def filter_issues(self, issues: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -170,4 +170,4 @@ class NonActionableIssueFilter:
                 json.dump(record, f, indent=2, ensure_ascii=False)
 
         except Exception as e:
-            self.logger.debug(f"Failed to save dropped issue record: {e}")
+            self.logger.debug(f"Failed to save dropped issue record: {e}", exc_info=True)

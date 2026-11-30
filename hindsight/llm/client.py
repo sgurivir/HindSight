@@ -16,6 +16,7 @@ Thread/loop affinity:
 from __future__ import annotations
 
 import asyncio
+import random
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
@@ -39,6 +40,39 @@ logger = get_logger(__name__)
 
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_RETRY_DELAYS = (60, 60, 90)  # seconds; matches legacy DEFAULT_RETRY_DELAYS
+
+# Connection-level failures (stale keep-alive reset, refused connect, pool
+# momentarily exhausted) and read timeouts say nothing about gateway load, so
+# they retry after a short delay instead of the long rate-limit / server-error
+# backoff above. A read timeout is a single stalled request — observed retries
+# complete normally while concurrent requests keep succeeding.
+TRANSPORT_RETRY_DELAYS = (0.5, 2, 5)  # seconds
+
+# Auth rejections that trigger one forced token refresh + immediate retry for
+# AppleConnect auto-refresh sessions.
+AUTH_REJECTED_STATUSES = (401, 403)
+
+# Fraction of the base retry delay used as a +/- jitter window, so many
+# concurrently-retrying requests don't all wake up and hammer the gateway at
+# the exact same instant (thundering herd after a shared rate-limit window).
+RETRY_JITTER_FRACTION = 0.2
+
+# httpx connection pool sizing. `N` connections are sized from the session's
+# `max_workers` (one concurrent function analysis ~= one in-flight request)
+# plus headroom for the handful of tool calls a single iteration can dispatch
+# concurrently (`_execute_tools_concurrently` in `iterate.py`). When no
+# `max_workers` hint is available (one-shot callers outside a session), fall
+# back to a modest fixed pool.
+DEFAULT_MAX_CONNECTIONS = 10
+CONNECTION_HEADROOM = 4
+KEEPALIVE_EXPIRY_SECONDS = 30.0
+
+# Granular timeouts: the read timeout is the only one that needs to be long
+# (waiting on the model to finish generating); connect/write/pool failures
+# should surface quickly instead of hanging for the same multi-minute budget.
+CONNECT_TIMEOUT_SECONDS = 10.0
+WRITE_TIMEOUT_SECONDS = 30.0
+POOL_TIMEOUT_SECONDS = 10.0
 
 INPUT_TOO_LONG_ERROR = "input is too long"
 
@@ -76,11 +110,24 @@ class AsyncLLMClient:
         *,
         max_retries: int = DEFAULT_MAX_RETRIES,
         retry_delays: tuple[int, ...] = DEFAULT_RETRY_DELAYS,
+        max_workers: Optional[int] = None,
     ):
+        """
+        `max_workers` sizes the httpx connection pool: it should be the
+        session's configured concurrent-function limit (`AnalysisContext.
+        max_workers`), so one worker's LLM call always has a free connection.
+        Headroom is added automatically for the few tool calls one iteration
+        can fan out concurrently. Leave unset for one-shot callers outside a
+        session (directory classifier, file-summary generator) — they fall
+        back to a modest fixed pool.
+        """
         self.config = config
         self._auth = build_auth_state(config)
         self._max_retries = max_retries
         self._retry_delays = retry_delays
+        self._max_connections = (
+            max_workers if max_workers and max_workers > 0 else DEFAULT_MAX_CONNECTIONS
+        ) + CONNECTION_HEADROOM
         self._http: Optional[httpx.AsyncClient] = None
         self._http_lock = asyncio.Lock()
 
@@ -190,30 +237,50 @@ class AsyncLLMClient:
         async with self._http_lock:
             if self._http is None:
                 self._http = httpx.AsyncClient(
-                    timeout=self.config.timeout,
+                    timeout=httpx.Timeout(
+                        connect=CONNECT_TIMEOUT_SECONDS,
+                        read=self.config.timeout,
+                        write=WRITE_TIMEOUT_SECONDS,
+                        pool=POOL_TIMEOUT_SECONDS,
+                    ),
+                    limits=httpx.Limits(
+                        max_connections=self._max_connections,
+                        max_keepalive_connections=self._max_connections,
+                        keepalive_expiry=KEEPALIVE_EXPIRY_SECONDS,
+                    ),
                     verify=self._auth.verify_ssl,
                     trust_env=False,  # CVE-2024-35195: don't read .netrc
                     follow_redirects=False,
                 )
                 logger.debug(
                     f"Created httpx.AsyncClient for {self.config.api_url} "
-                    f"(verify={self._auth.verify_ssl}, trust_env=False)"
+                    f"(verify={self._auth.verify_ssl}, trust_env=False, "
+                    f"max_connections={self._max_connections})"
                 )
         return self._http
 
     async def _post_with_retries(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """POST with the legacy retry policy: 3 retries on 429/5xx/timeout/network."""
+        """POST with the legacy retry policy: 3 retries on 429/5xx/timeout/network.
+
+        Connection-level failures and read timeouts retry on
+        `TRANSPORT_RETRY_DELAYS`; 429 and 5xx keep the long `retry_delays`
+        backoff. A 401/403 on
+        an AppleConnect auto-refresh session forces one token refresh and
+        retries immediately without consuming a retry attempt.
+        """
         http = await self._ensure_http()
         last_error: str = "unknown"
+        auth_refreshed = False
+        attempt = 0
 
-        for attempt in range(self._max_retries + 1):
+        while attempt <= self._max_retries:
             # Refresh Apple OIDC token if our session uses auto-refresh.
             # AppleConnectTokenManager is sync; run in a thread so we don't
             # block the event loop on any internal I/O it does.
             await asyncio.to_thread(refresh_auth_if_needed, self._auth)
 
+            start = time.monotonic()
             try:
-                start = time.monotonic()
                 response = await http.post(
                     self.config.api_url,
                     headers=self._auth.headers,
@@ -225,7 +292,12 @@ class AsyncLLMClient:
                 if response.status_code == 200:
                     if attempt > 0:
                         logger.info(f"LLM request succeeded after {attempt} retries")
-                    return response.json()
+                    try:
+                        return response.json()
+                    except ValueError as exc:
+                        raise LLMResponseShapeError(
+                            f"Non-JSON 200 response: {response.text[:200]}"
+                        ) from exc
 
                 error_text = response.text
                 logger.error(
@@ -235,9 +307,26 @@ class AsyncLLMClient:
                 if response.status_code == 400 and INPUT_TOO_LONG_ERROR in error_text.lower():
                     raise LLMFatalError("input_too_long", status_code=400)
 
+                if (
+                    response.status_code in AUTH_REJECTED_STATUSES
+                    and self._auth.use_apple_connect_auto_refresh
+                    and not auth_refreshed
+                ):
+                    auth_refreshed = True
+                    logger.warning(
+                        f"LLM request rejected with {response.status_code}; forcing token refresh and retrying"
+                    )
+                    await asyncio.to_thread(refresh_auth_if_needed, self._auth, force=True)
+                    continue
+
                 if response.status_code in (500, 502, 503, 504):
                     if attempt < self._max_retries:
-                        await self._wait_before_retry(attempt, f"server error {response.status_code}")
+                        await self._wait_before_retry(
+                            attempt,
+                            f"server error {response.status_code}",
+                            retry_after=self._parse_retry_after(response),
+                        )
+                        attempt += 1
                         continue
                     raise LLMTransientError(
                         f"server_error: {error_text[:500]}",
@@ -246,7 +335,10 @@ class AsyncLLMClient:
 
                 if response.status_code == 429:
                     if attempt < self._max_retries:
-                        await self._wait_before_retry(attempt, "rate limit (429)")
+                        await self._wait_before_retry(
+                            attempt, "rate limit (429)", retry_after=self._parse_retry_after(response)
+                        )
+                        attempt += 1
                         continue
                     raise LLMTransientError("rate_limit_exceeded", status_code=429)
 
@@ -256,29 +348,85 @@ class AsyncLLMClient:
                     status_code=response.status_code,
                 )
 
-            except httpx.TimeoutException as exc:
-                last_error = f"timeout: {exc}"
+            except (httpx.PoolTimeout, httpx.ConnectTimeout) as exc:
+                # Checked before the generic TimeoutException: these are
+                # connection-level, not "the model is slow".
+                last_error = f"timeout: {exc!r}"
                 if attempt < self._max_retries:
-                    await self._wait_before_retry(attempt, "timeout")
+                    await self._wait_before_retry(
+                        attempt, f"connection timeout: {exc!r}", delays=TRANSPORT_RETRY_DELAYS
+                    )
+                    attempt += 1
+                    continue
+                raise LLMTransientError(last_error) from exc
+            except httpx.TimeoutException as exc:
+                elapsed = time.monotonic() - start
+                last_error = f"timeout after {elapsed:.1f}s: {exc!r}"
+                if attempt < self._max_retries:
+                    await self._wait_before_retry(
+                        attempt,
+                        f"{type(exc).__name__} after {elapsed:.1f}s",
+                        delays=TRANSPORT_RETRY_DELAYS,
+                    )
+                    attempt += 1
                     continue
                 raise LLMTransientError(last_error) from exc
             except httpx.RequestError as exc:
-                last_error = f"network: {exc}"
+                last_error = f"network: {exc!r}"
                 if attempt < self._max_retries:
-                    await self._wait_before_retry(attempt, f"network error: {exc}")
+                    await self._wait_before_retry(
+                        attempt, f"network error: {exc!r}", delays=TRANSPORT_RETRY_DELAYS
+                    )
+                    attempt += 1
                     continue
                 raise LLMTransientError(last_error) from exc
 
         # Defensive: the loop above either returns or raises.
         raise LLMTransientError(f"max_retries_exceeded: {last_error}")
 
-    async def _wait_before_retry(self, attempt: int, reason: str) -> None:
-        delay = self._retry_delays[min(attempt, len(self._retry_delays) - 1)]
+    async def _wait_before_retry(
+        self,
+        attempt: int,
+        reason: str,
+        *,
+        retry_after: Optional[float] = None,
+        delays: Optional[tuple[float, ...]] = None,
+    ) -> None:
+        """Sleep before the next retry attempt.
+
+        Honors a server-provided `Retry-After` value when present; otherwise
+        backs off by `delays[attempt]` (default: this client's `retry_delays`)
+        with +/- jitter so many requests retrying after the same rate-limit
+        window don't all wake up and retry at the exact same instant.
+        """
+        delay = retry_after if retry_after is not None else self._jittered_delay(attempt, delays)
         logger.warning(
-            f"LLM request failing ({reason}); waiting {delay}s before retry "
+            f"LLM request failing ({reason}); waiting {delay:.1f}s before retry "
             f"(attempt {attempt + 1}/{self._max_retries + 1})"
         )
         await asyncio.sleep(delay)
+
+    def _jittered_delay(self, attempt: int, delays: Optional[tuple[float, ...]] = None) -> float:
+        schedule = delays or self._retry_delays
+        base = schedule[min(attempt, len(schedule) - 1)]
+        jitter_span = base * RETRY_JITTER_FRACTION
+        return max(0.0, base + random.uniform(-jitter_span, jitter_span))
+
+    @staticmethod
+    def _parse_retry_after(response: httpx.Response) -> Optional[float]:
+        """Parse a numeric-seconds `Retry-After` header, if present.
+
+        Only the delay-seconds form is supported (what every gateway we talk
+        to sends); an HTTP-date value is ignored and falls back to the
+        jittered backoff.
+        """
+        value = response.headers.get("Retry-After")
+        if value is None:
+            return None
+        try:
+            return max(0.0, float(value))
+        except ValueError:
+            return None
 
     @staticmethod
     def _extract_text(response: Dict[str, Any]) -> str:

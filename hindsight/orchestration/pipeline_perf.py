@@ -31,8 +31,11 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from hindsight.core.prompts.fallback_prompts import FALLBACK_PERF_SYSTEM
 from hindsight.llm import (
     IterativeRunner,
+    bounded_gather,
+    coerce_outcome_value,
     stage_perf_analysis,
     stage_perf_context,
 )
@@ -47,7 +50,6 @@ from .events import (
     RunStartedEvent,
 )
 from .session import AnalysisSession
-from .worker import bounded_gather
 
 logger = get_logger(__name__)
 
@@ -319,14 +321,14 @@ class PerfPipeline:
             token_callback=self._token_usage_relay(),
         )
 
-        if outcome.error or outcome.text is None:
+        if outcome.error or outcome.value is None:
             logger.warning(
                 f"Stage A failed (error={outcome.error}, iterations={outcome.iterations})"
             )
             return None
 
         try:
-            bundle = json.loads(outcome.text)
+            bundle = coerce_outcome_value(outcome.value)
         except json.JSONDecodeError as exc:
             logger.warning(f"Stage A response was not valid JSON: {exc}")
             return None
@@ -381,14 +383,14 @@ class PerfPipeline:
             token_callback=self._token_usage_relay(),
         )
 
-        if outcome.error or outcome.text is None:
+        if outcome.error or outcome.value is None:
             logger.warning(
                 f"Stage B failed (error={outcome.error}, iterations={outcome.iterations})"
             )
             return None
 
         try:
-            issues = json.loads(outcome.text)
+            issues = coerce_outcome_value(outcome.value)
         except json.JSONDecodeError as exc:
             logger.warning(f"Stage B response was not valid JSON: {exc}")
             return None
@@ -482,15 +484,13 @@ class PerfPipeline:
     @staticmethod
     def _load_prompt_file(filename: str) -> str:
         """Load a prompt markdown file from `hindsight/core/prompts/`."""
-        from pathlib import Path
+        from ..core.prompts.prompt_files import read_prompt_file
 
-        prompts_dir = Path(__file__).resolve().parent.parent / "core" / "prompts"
-        filepath = prompts_dir / filename
         try:
-            return filepath.read_text(encoding="utf-8")
+            return read_prompt_file(filename)
         except FileNotFoundError:
-            logger.error(f"Prompt file not found: {filepath}")
-            return "You are a performance engineer analyzing code for optimization opportunities."
+            logger.error(f"Prompt file not found: {filename}")
+            return FALLBACK_PERF_SYSTEM
 
     def _token_usage_relay(self) -> Optional[Callable[[Any, int], None]]:
         if self.token_callback is None:

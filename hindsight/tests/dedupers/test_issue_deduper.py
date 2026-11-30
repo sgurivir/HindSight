@@ -161,11 +161,24 @@ class TestIssueDeduper:
     def test_context_manager(self, mock_store, mock_embed, temp_artifacts_dir):
         """Test context manager usage."""
         mock_embed.get_instance.return_value = Mock()
-        
+
         with IssueDeduper(artifacts_dir=temp_artifacts_dir, analyzer_type="code_analysis") as deduper:
             assert deduper is not None
             result = deduper.dedupe([])
             assert result == []
+
+    @patch('hindsight.dedupers.issue_deduper.issue_ingester.EmbeddingGenerator')
+    @patch('hindsight.dedupers.issue_deduper.issue_ingester.VectorStore')
+    def test_context_manager_cleans_up_when_dedupe_raises(self, mock_store, mock_embed, temp_artifacts_dir):
+        """The `with` statement must still release resources when `dedupe()` raises."""
+        mock_embed.get_instance.return_value = Mock()
+
+        with patch.object(IssueDeduper, 'cleanup', autospec=True) as mock_cleanup:
+            with pytest.raises(RuntimeError):
+                with IssueDeduper(artifacts_dir=temp_artifacts_dir, analyzer_type="code_analysis") as deduper:
+                    with patch.object(deduper, 'dedupe', side_effect=RuntimeError("boom")):
+                        deduper.dedupe([])
+            mock_cleanup.assert_called_once()
 
 
 class TestDuplicateDetector:

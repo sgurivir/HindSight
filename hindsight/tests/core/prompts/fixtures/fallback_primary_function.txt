@@ -1,0 +1,14 @@
+CRITICAL: Your previous response did not contain a valid context bundle.
+
+You MUST respond with ONLY a valid JSON OBJECT containing a `primary_function` key (a dict describing the function under analysis).
+
+### Required schema
+```json
+{
+  "primary_function": { "name": "string", "file_path": "string", "source": "string", "start_line": 0, "end_line": 0 },
+  "callees": [], "callers": [], "data_types": [], "constants_and_globals": [],
+  "collection_notes": []
+}
+```
+
+Your response MUST start with `{` and end with `}`. Return JSON ONLY — no markdown fences, no arrays, no prose.

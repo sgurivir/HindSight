@@ -93,7 +93,9 @@ class HotspotDownloader:
         # space-separated dataSet yields a misleading 401). Normalize so users
         # can paste either form, e.g. "Rave Seed 2 (24A5370h)".
         self.dataset = dataset.replace(" ", "_")
-        self.device = device
+        # Device codes are case-sensitive server-side (a lowercase "v53" yields
+        # a 404). Normalize so users can paste either form.
+        self.device = device.upper()
         self.context_filter = context_filter
         self.country_code = country_code
         self.slice_type = slice_type

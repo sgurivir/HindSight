@@ -1,0 +1,8 @@
+{
+  "extracted": {
+    "valid": false,
+    "low_confidence": true,
+    "reason": "The fix only guards the leaf frame; the caller two levels up still races on the same field."
+  },
+  "valid": true
+}

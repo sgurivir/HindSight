@@ -1,0 +1,13 @@
+{
+  "extracted": [
+    {
+      "function_name": "parseJSON",
+      "file_path": "src/JSON.swift",
+      "line_number": "12",
+      "severity": "medium",
+      "issue": "Repeated parsing in a loop",
+      "category": "performance"
+    }
+  ],
+  "valid": true
+}

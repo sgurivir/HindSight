@@ -114,12 +114,15 @@ def build_auth_state(config: LLMClientConfig) -> AuthState:
     )
 
 
-def refresh_auth_if_needed(state: AuthState) -> None:
+def refresh_auth_if_needed(state: AuthState, *, force: bool = False) -> None:
     """If the session is on AppleConnect auto-refresh, fetch a fresh token.
 
     Called by the client before each request. No-op for static-credential
     sessions. Safe to call from a thread (`AppleConnectTokenManager` is
     sync but its internal mutex is reentrant-friendly).
+
+    `force=True` skips the token manager's `needs_refresh()` check — used
+    after the server rejects the current token with 401/403.
     """
     if not state.use_apple_connect_auto_refresh:
         return
@@ -127,15 +130,20 @@ def refresh_auth_if_needed(state: AuthState) -> None:
         from hindsight.utils.api_key_util import get_token_manager
 
         tm = get_token_manager()
-        if not tm.needs_refresh():
+        if not force and not tm.needs_refresh():
             return
         logger.info("Refreshing AppleConnect token...")
         token = tm.get_token()
         if not token:
             logger.warning("Failed to get AppleConnect token - headers not updated")
             return
-        state.headers["Authorization"] = f"Bearer {token}"
-        state.headers["X-Apple-OIDC-Token"] = token
+        # Swap in a new dict rather than mutating in place: this runs in a
+        # worker thread while other coroutines read `state.headers`.
+        state.headers = {
+            **state.headers,
+            "Authorization": f"Bearer {token}",
+            "X-Apple-OIDC-Token": token,
+        }
         preview = f"{token[:4]}...{token[-4:]}" if len(token) > 8 else "****"
         logger.info(f"AppleConnect token refreshed (token: {preview})")
     except ImportError as exc:

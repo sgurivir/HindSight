@@ -1,0 +1,1 @@
+REMINDER: You are approaching the iteration limit. You have a few more iterations remaining. Please start wrapping up your context collection and prepare to generate your final JSON output. If you have gathered sufficient context, you may produce your JSON result now. Otherwise, make only essential tool calls and then produce your final output.

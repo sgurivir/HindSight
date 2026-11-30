@@ -14,6 +14,9 @@ from typing import List, Optional
 
 from ..core.exceptions import RepositoryNotFoundError, GitOperationError, RepositoryError
 
+# Deadline for every git/p4 subprocess invocation in this module.
+DEFAULT_VCS_TIMEOUT_SECONDS = 120
+
 
 class RepositoryVendor(ABC):
     """Abstract interface for repository vendor implementations."""
@@ -65,7 +68,8 @@ class RepositoryVendorGit(RepositoryVendor):
                 cwd=repo_path,
                 capture_output=True,
                 text=True,
-                check=True
+                check=True,
+                timeout=DEFAULT_VCS_TIMEOUT_SECONDS,
             )
 
             # Filter out empty lines and return list of file paths
@@ -73,9 +77,9 @@ class RepositoryVendorGit(RepositoryVendor):
             return files
 
         except subprocess.CalledProcessError as e:
-            raise GitOperationError("git diff --name-only", e.stderr)
-        except Exception as e:
-            raise GitOperationError("git diff", str(e))
+            raise GitOperationError("git diff --name-only", e.stderr) from e
+        except (subprocess.TimeoutExpired, OSError) as e:
+            raise GitOperationError("git diff --name-only", str(e)) from e
 
 
 class RepositoryVendorPerforce(RepositoryVendor):
@@ -112,7 +116,8 @@ class RepositoryVendorPerforce(RepositoryVendor):
                 cwd=repo_path,
                 capture_output=True,
                 text=True,
-                check=True
+                check=True,
+                timeout=DEFAULT_VCS_TIMEOUT_SECONDS,
             )
 
             # Parse Perforce output to extract file paths
@@ -131,9 +136,9 @@ class RepositoryVendorPerforce(RepositoryVendor):
             return files
 
         except subprocess.CalledProcessError as e:
-            raise GitOperationError("p4 files", e.stderr)
-        except Exception as e:
-            raise GitOperationError("p4 files", str(e))
+            raise GitOperationError("p4 files", e.stderr) from e
+        except (subprocess.TimeoutExpired, OSError) as e:
+            raise GitOperationError("p4 files", str(e)) from e
 
 
 class RepositoryManager:

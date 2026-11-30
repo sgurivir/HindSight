@@ -1,0 +1,29 @@
+Please analyze this code issue and determine if it's worth pursuing.
+
+The source code has been provided below for your analysis. You do NOT need to use tools to read the file - the relevant code is already included.
+
+SOURCE CODE CONTEXT (from analysis stage):
+```
+some code
+```
+
+ISSUE DETAILS:
+{
+  "issue": "x",
+  "category": "",
+  "issueType": "",
+  "severity": "",
+  "description": "",
+  "suggestion": "",
+  "file_path": "a.py",
+  "line_number": "1",
+  "code_snippet": ""
+}
+
+FILE LOCATION:
+- File: a.py
+- Line: 1
+
+Respond with JSON format:
+- To filter out the issue: {"result": true, "reason": "..."}
+- To keep the issue: {"result": false, "reason": "..."}

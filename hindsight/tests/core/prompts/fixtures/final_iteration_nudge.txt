@@ -1,0 +1,1 @@
+CRITICAL: This is your FINAL iteration. You MUST produce your JSON verdict NOW based on what you have gathered so far. Do NOT request any more tools. Respond ONLY with your final JSON analysis result.

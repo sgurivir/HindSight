@@ -15,6 +15,9 @@ from ...utils.log_util import setup_default_logging
 # Supported file extensions for Python parsing
 SUPPORTED_EXTENSIONS = [".py"]
 
+# Deadline for ast-grep subprocess calls below.
+DEFAULT_AST_GREP_TIMEOUT_SECONDS = 600
+
 class PythonASTUtil:
     """
     Utility class for analyzing Python code using ast-grep.
@@ -47,7 +50,8 @@ class PythonASTUtil:
                 cmd,
                 capture_output=True,
                 text=True,
-                check=True
+                check=True,
+                timeout=DEFAULT_AST_GREP_TIMEOUT_SECONDS,
             )
 
             if result.stdout.strip():
@@ -58,6 +62,9 @@ class PythonASTUtil:
         except subprocess.CalledProcessError as e:
             logging.error(f"ast-grep failed: {e}")
             logging.error(f"stderr: {e.stderr}")
+            return []
+        except subprocess.TimeoutExpired as e:
+            logging.error(f"ast-grep timed out after {DEFAULT_AST_GREP_TIMEOUT_SECONDS}s: {e}")
             return []
         except json.JSONDecodeError as e:
             logging.error(f"Failed to parse ast-grep JSON output: {e}")
@@ -499,8 +506,8 @@ def main():
 
     # Check if ast-grep is available
     try:
-        subprocess.run(["ast-grep", "--version"], capture_output=True, check=True)
-    except (subprocess.CalledProcessError, FileNotFoundError):
+        subprocess.run(["ast-grep", "--version"], capture_output=True, check=True, timeout=10)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
         logging.error("ast-grep is not installed or not in PATH. Please install ast-grep first.")
         return 1
 

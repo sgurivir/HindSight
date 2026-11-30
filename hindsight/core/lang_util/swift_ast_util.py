@@ -18,6 +18,9 @@ from typing import Dict, List, Optional, Set, Tuple, Any, NamedTuple
 
 from ...utils.log_util import setup_default_logging
 
+# Deadline for sourcekitten / xcrun subprocess calls below.
+DEFAULT_SWIFT_AST_TIMEOUT_SECONDS = 600
+
 
 class NormalizedName(NamedTuple):
     """Normalized components of a Swift function/method name for efficient matching."""
@@ -122,8 +125,11 @@ def normalize_name(callee: str) -> NormalizedName:
     )
 
 
-def _run(cmd: List[str], capture: bool = True) -> str:
-    p = subprocess.run(cmd, capture_output=capture, text=True)
+def _run(cmd: List[str], capture: bool = True, timeout: float = DEFAULT_SWIFT_AST_TIMEOUT_SECONDS) -> str:
+    try:
+        p = subprocess.run(cmd, capture_output=capture, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Command timed out after {timeout}s: {' '.join(cmd)}") from exc
     if p.returncode != 0:
         raise RuntimeError(f"Command failed: {' '.join(cmd)}\nSTDERR:\n{p.stderr}")
     return p.stdout if capture else ""

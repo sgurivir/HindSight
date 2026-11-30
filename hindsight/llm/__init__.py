@@ -17,6 +17,7 @@ Public surface:
     StageSpec, stage_*                            — 11 stage factories
     ToolCall, extract_tool_requests               — JSON-embedded tool protocol
     one_shot_text, one_shot_json                  — single-call helpers
+    bounded_gather, WorkerOutcome, summarize      — bounded async fan-out
 
 `PromptBuilder` is intentionally NOT re-exported at the package level: the
 legacy `hindsight/core/prompts/` package has a circular import with the legacy
@@ -37,7 +38,7 @@ from .errors import (
     LLMTokenLimitExceeded,
     LLMTransientError,
 )
-from .iterate import IterativeRunner, IterationOutcome, ToolExecutor
+from .iterate import IterativeRunner, IterationOutcome, ToolExecutor, coerce_outcome_value
 from .json_extract import find_all_json_arrays, find_all_json_objects
 from .logger import ConversationLogger
 from .rate_limit import AsyncRateLimiter
@@ -54,6 +55,9 @@ from .stages import (
     stage_perf_analysis,
     stage_perf_context,
     stage_response_challenger,
+    stage_sa_spindump_context,
+    stage_sb_spindump_analysis,
+    stage_sc_spindump_validator,
     stage_ta_trace_context,
     stage_tb_trace_analysis,
     stage_tc_trace_validator,
@@ -66,6 +70,7 @@ from .sync_bridge import (
     one_shot_text_sync,
 )
 from .tool_protocol import ToolCall, extract_tool_requests, make_legacy_tool_use_block
+from .worker import WorkerOutcome, bounded_gather, summarize
 
 __all__ = [
     "AsyncLLMClient",
@@ -87,8 +92,11 @@ __all__ = [
     "SyncStageRunner",
     "ToolCall",
     "ToolExecutor",
+    "WorkerOutcome",
+    "bounded_gather",
     "build_payload",
     "check_token_limit",
+    "coerce_outcome_value",
     "estimate_tokens",
     "extract_tool_requests",
     "find_all_json_arrays",
@@ -110,8 +118,12 @@ __all__ = [
     "stage_perf_analysis",
     "stage_perf_context",
     "stage_response_challenger",
+    "stage_sa_spindump_context",
+    "stage_sb_spindump_analysis",
+    "stage_sc_spindump_validator",
     "stage_ta_trace_context",
     "stage_tb_trace_analysis",
     "stage_tc_trace_validator",
     "stage_trivial_filter",
+    "summarize",
 ]

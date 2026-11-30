@@ -12,6 +12,7 @@ because the module gets imported twice (once via package init, once as __main__)
 # Import specific classes to avoid circular imports
 # Note: code_analyzer excluded - use `from hindsight.analyzers.code_analyzer import ...` directly
 from .trace_analyzer import TraceAnalyzer, TraceAnalysisRunner
+from .spindump_analyzer import SpindumpAnalyzer, SpindumpAnalysisRunner
 from .directory_classifier import DirectoryClassifier, LLMBasedDirectoryClassifier
 from .base_analyzer import BaseAnalyzer
 from .token_tracker import TokenTracker
@@ -19,6 +20,8 @@ from .token_tracker import TokenTracker
 __all__ = [
     'TraceAnalyzer',
     'TraceAnalysisRunner',
+    'SpindumpAnalyzer',
+    'SpindumpAnalysisRunner',
     'DirectoryClassifier',
     'LLMBasedDirectoryClassifier',
     'BaseAnalyzer',

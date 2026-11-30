@@ -15,7 +15,15 @@ class TraceAnalysysResultsLocalFSSubscriber(TraceAnalysisSubscriber):
     """
     Concrete subscriber that writes trace analysis results to JSON files on local filesystem.
     Maintains the exact same file structure and naming as the current implementation.
+
+    Subclasses that share this on-disk shape but need their own results
+    directory override `ANALYSIS_SUBDIR` (see
+    `SpindumpAnalysysResultsLocalFSSubscriber`).
     """
+
+    # Directory under `{base_output_dir}/{repo_name}/results/` that results land
+    # in. Overridden by subclasses; changing it here changes trace output.
+    ANALYSIS_SUBDIR = "trace_analysis"
 
     def __init__(self, base_output_dir: str):
         """
@@ -36,9 +44,10 @@ class TraceAnalysysResultsLocalFSSubscriber(TraceAnalysisSubscriber):
             repo_name: Name of the repository
         """
         with self._lock:
-            # Create the directory structure: base_output_dir/repo_name/results/trace_analysis
+            # Create the directory structure:
+            # base_output_dir/repo_name/results/<ANALYSIS_SUBDIR>
             repo_artifacts_dir = os.path.join(self.base_output_dir, repo_name)
-            analysis_dir = os.path.join(repo_artifacts_dir, "results", "trace_analysis")
+            analysis_dir = os.path.join(repo_artifacts_dir, "results", self.ANALYSIS_SUBDIR)
 
             os.makedirs(analysis_dir, exist_ok=True)
             self._repo_dirs[repo_name] = analysis_dir

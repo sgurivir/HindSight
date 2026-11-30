@@ -25,11 +25,7 @@ from hindsight.utils.log_util import get_logger
 from hindsight.utils.output_directory_provider import get_output_directory_provider
 
 from ..tool_protocol import ToolCall
-from .schemas import (
-    get_tool_names,
-    normalize_parameters,
-    validate_tool_parameters,
-)
+from .schemas import get_tool_names, validate_tool_arguments
 
 logger = get_logger(__name__)
 
@@ -203,11 +199,10 @@ class ToolRegistry:
             available = ", ".join(get_tool_names())
             return f"Error: Unknown tool '{name}'. Available tools: {available}"
 
-        ok, err = validate_tool_parameters(name, call.args)
-        if not ok:
+        normalized, err = validate_tool_arguments(name, call.args)
+        if err is not None:
             return f"Error: {err}"
 
-        normalized = normalize_parameters(name, call.args)
         handler = self._handlers[name]
 
         try:

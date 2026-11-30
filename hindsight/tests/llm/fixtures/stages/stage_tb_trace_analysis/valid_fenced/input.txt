@@ -1,0 +1,5 @@
+The callstack shows a main-thread-blocking issue:
+
+```json
+[{"function_name": "loadImage", "file_path": "src/ImageLoader.swift", "line_number": "40", "severity": "high", "issue": "Synchronous disk read on main thread", "description": "loadImage reads from disk synchronously.", "suggestion": "Move the read to a background queue.", "category": "performance", "issueType": "main-thread-blocking"}]
+```

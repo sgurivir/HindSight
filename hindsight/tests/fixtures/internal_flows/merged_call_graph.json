@@ -1,0 +1,47 @@
+[
+  {
+    "file": "Session.swift",
+    "functions": [
+      {"function": "Session::logout()", "context": {"start": 17, "end": 20}, "functions_invoked": []},
+      {"function": "Session::sendRequest()", "context": {"start": 22, "end": 25}, "functions_invoked": []},
+      {"function": "Session::sendRequestSafely()", "context": {"start": 28, "end": 32}, "functions_invoked": []},
+      {"function": "Session::setDurationFromServer(ms:)", "context": {"start": 36, "end": 39}, "functions_invoked": []},
+      {"function": "Session::setDurationFromServerCorrectly(ms:)", "context": {"start": 42, "end": 44}, "functions_invoked": []},
+      {"function": "Session::minutesElapsed()", "context": {"start": 46, "end": 49}, "functions_invoked": []},
+      {"function": "Session::setEmailFromImport(_:)", "context": {"start": 53, "end": 56}, "functions_invoked": []},
+      {"function": "Session::setEmailFromSignup(_:)", "context": {"start": 59, "end": 61}, "functions_invoked": []},
+      {"function": "Session::matchesStoredEmail(_:)", "context": {"start": 63, "end": 66}, "functions_invoked": []},
+      {"function": "Session::refreshStatusInBackground()", "context": {"start": 70, "end": 76}, "functions_invoked": []},
+      {"function": "Session::refreshStatusInBackgroundSafely()", "context": {"start": 79, "end": 86}, "functions_invoked": []},
+      {"function": "Session::persistToken(_:)", "context": {"start": 90, "end": 93}, "functions_invoked": []},
+      {"function": "Session::loadToken()", "context": {"start": 95, "end": 97}, "functions_invoked": []},
+      {"function": "Session::notifyExpired()", "context": {"start": 99, "end": 101}, "functions_invoked": []},
+      {"function": "Session::observeExpired()", "context": {"start": 103, "end": 105}, "functions_invoked": []},
+      {"function": "Session::handleExpiry()", "context": {"start": 107, "end": 109}, "functions_invoked": []}
+    ]
+  },
+  {
+    "file": "Cart.m",
+    "functions": [
+      {"function": "Cart::encodeWithCoder:", "context": {"start": 16, "end": 19}, "functions_invoked": []},
+      {"function": "Cart::initWithCoder:", "context": {"start": 21, "end": 27}, "functions_invoked": []},
+      {"function": "Cart::updateProfileName:", "context": {"start": 31, "end": 39}, "functions_invoked": []},
+      {"function": "Cart::updateProfileNameSafely:", "context": {"start": 42, "end": 48}, "functions_invoked": []},
+      {"function": "Cart::addItemWithoutUpdatingTotal:", "context": {"start": 52, "end": 55}, "functions_invoked": []},
+      {"function": "Cart::addItemAndUpdateTotal:", "context": {"start": 58, "end": 61}, "functions_invoked": []},
+      {"function": "Cart::lastItemPrice", "context": {"start": 65, "end": 70}, "functions_invoked": []},
+      {"function": "Cart::lastItemPriceSafe", "context": {"start": 73, "end": 79}, "functions_invoked": []},
+      {"function": "Cart::saveTotal", "context": {"start": 83, "end": 85}, "functions_invoked": []},
+      {"function": "Cart::loadTotal", "context": {"start": 87, "end": 89}, "functions_invoked": []},
+      {"function": "Cart::notifyUpdated", "context": {"start": 91, "end": 93}, "functions_invoked": []},
+      {"function": "Cart::observeUpdated", "context": {"start": 95, "end": 97}, "functions_invoked": []},
+      {
+        "function": "Cart::handleCartUpdate:",
+        "context": {"start": 99, "end": 101},
+        "functions_invoked": [{"function": "Cart::loadTotal"}]
+      },
+      {"function": "CartSafe::encodeWithCoder:", "context": {"start": 113, "end": 115}, "functions_invoked": []},
+      {"function": "CartSafe::initWithCoder:", "context": {"start": 117, "end": 123}, "functions_invoked": []}
+    ]
+  }
+]

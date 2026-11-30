@@ -14,7 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from hindsight.core.constants import MODEL_CLAUDE_SONNET_3_5_V2
+from hindsight.core.constants import MODEL_CLAUDE_SONNET_4_5
 
 # Add project root to path
 project_root = Path(__file__).parent.parent.parent
@@ -117,7 +117,7 @@ def sample_config(temp_dir) -> Dict[str, Any]:
     return {
         'project_name': 'test-project',
         'api_end_point': 'https://api.anthropic.com/v1/messages',
-        'model': MODEL_CLAUDE_SONNET_3_5_V2,
+        'model': MODEL_CLAUDE_SONNET_4_5,
         'llm_provider_type': 'aws_bedrock',
         'path_to_repo': temp_dir,  # Use actual temp directory that exists
         'exclude_directories': ['node_modules', '.git', 'build'],
@@ -226,6 +226,29 @@ def temp_analysis_results_dir(temp_dir, sample_code_analysis_result):
 # ============================================================================
 
 @pytest.fixture
+def httpx_client_counter(monkeypatch):
+    """Factory fixture: count every `httpx.AsyncClient()` constructed during
+    the test, optionally forcing a `MockTransport` so no send touches the
+    network. See `hindsight/tests/support/httpx_client_counter.py` and
+    `docs/ANALYZER_LLM_INFRA_REMEDIATION_PLAN.md` Phase 0's client-count probe.
+
+    Usage::
+
+        counter = httpx_client_counter(handler=my_mock_transport_handler)
+        ...
+        assert counter.count == 1
+    """
+    from hindsight.tests.support.httpx_client_counter import HttpxClientCounter
+
+    def _make(*, handler=None):
+        counter = HttpxClientCounter()
+        counter.install(monkeypatch, handler=handler)
+        return counter
+
+    return _make
+
+
+@pytest.fixture
 def mock_logger():
     """Create a mock logger for testing."""
     return MagicMock()
@@ -262,7 +285,7 @@ def valid_config_dict():
     return {
         'project_name': 'test-project',
         'api_end_point': 'https://api.anthropic.com/v1/messages',
-        'model': MODEL_CLAUDE_SONNET_3_5_V2,
+        'model': MODEL_CLAUDE_SONNET_4_5,
         'llm_provider_type': 'aws_bedrock'
     }
 

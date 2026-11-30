@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import os
 import time
@@ -50,6 +51,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from hindsight.llm import (
     IterativeRunner,
+    bounded_gather,
+    coerce_outcome_value,
     stage_4a_context_collection,
     stage_4b_analysis,
     stage_call_tree_code,
@@ -69,18 +72,21 @@ from .events import (
 from .function_selector import FunctionFilters, FunctionWorkItem, select_functions
 from .auto_seed import seed_call_tree_summaries
 from .prior_knowledge import (
-    format_prior_knowledge_for_function,
-    format_prior_knowledge_for_functions,
+    aformat_prior_knowledge_for_function,
+    aformat_prior_knowledge_for_functions,
 )
 from .result_sink import AsyncResultSink
 from .session import AnalysisSession
-from .worker import bounded_gather
 
 logger = get_logger(__name__)
 
 
-# `issue_filter(issues, function_context) -> filtered_issues`. Sync because
-# the legacy UnifiedIssueFilter is sync; the pipeline runs it in to_thread.
+# `issue_filter(issues, function_context) -> filtered_issues` (sync callable,
+# e.g. in tests), an async callable with the same signature, or an object
+# exposing `afilter_issues(issues, function_context, *, llm, rate_limiter)`
+# (e.g. `UnifiedIssueFilter`) — `_apply_issue_filter` dispatches on which
+# shape it got, preferring the async path so the session's shared client is
+# reused instead of a private one spun up per level.
 IssueFilter = Callable[[List[Dict[str, Any]], Optional[str]], List[Dict[str, Any]]]
 
 # `token_callback(input_tokens, output_tokens)`. Fire-and-forget; exceptions
@@ -763,14 +769,14 @@ class CodePipeline:
             or ""
         )
         function_checksum = self._function_source_checksum(func_entry, file_path) if file_path else None
-        primary_block = format_prior_knowledge_for_function(
+        primary_block = await aformat_prior_knowledge_for_function(
             self.session.knowledge_store,
             subject="code",
             function_name=function_name,
             file_path=file_path,
             function_checksum=function_checksum,
         )
-        callee_block = format_prior_knowledge_for_functions(
+        callee_block = await aformat_prior_knowledge_for_functions(
             self.session.knowledge_store,
             subject="code",
             functions=_iter_callee_identities(func_entry),
@@ -791,13 +797,13 @@ class CodePipeline:
             token_callback=self._token_usage_relay(),
         )
 
-        if outcome.error or outcome.text is None:
+        if outcome.error or outcome.value is None:
             logger.warning(
                 f"Stage 4a failed (error={outcome.error}, iterations={outcome.iterations})"
             )
             return None
 
-        bundle = self._parse_context_bundle(outcome.text)
+        bundle = self._parse_context_bundle(outcome.value)
         if bundle is None:
             return None
 
@@ -828,14 +834,14 @@ class CodePipeline:
         # would have to re-issue `lookup_knowledge` calls to see them.
         primary_file = _bundle_primary_file(context_bundle)
         primary_checksum = _bundle_primary_checksum(context_bundle)
-        primary_block = format_prior_knowledge_for_function(
+        primary_block = await aformat_prior_knowledge_for_function(
             self.session.knowledge_store,
             subject="code",
             function_name=function_name,
             file_path=primary_file,
             function_checksum=primary_checksum,
         )
-        callee_block = format_prior_knowledge_for_functions(
+        callee_block = await aformat_prior_knowledge_for_functions(
             self.session.knowledge_store,
             subject="code",
             functions=_iter_bundle_callee_identities(context_bundle),
@@ -855,13 +861,13 @@ class CodePipeline:
             token_callback=self._token_usage_relay(),
         )
 
-        if outcome.error or outcome.text is None:
+        if outcome.error or outcome.value is None:
             logger.warning(
                 f"Stage 4b failed (error={outcome.error}, iterations={outcome.iterations})"
             )
             return None
 
-        return self._parse_issue_list(outcome.text)
+        return self._parse_issue_list(outcome.value)
 
     async def _run_call_tree_stage(
         self,
@@ -892,7 +898,7 @@ class CodePipeline:
         # Hydrate the prompt with prior knowledge for every node in the tree.
         # `format_prior_knowledge_for_functions` caps at 12 total entries so
         # large trees don't blow up the system prompt.
-        prior_block = format_prior_knowledge_for_functions(
+        prior_block = await aformat_prior_knowledge_for_functions(
             self.session.knowledge_store,
             subject="code",
             functions=_iter_tree_node_identities(tree_dict),
@@ -911,14 +917,14 @@ class CodePipeline:
             token_callback=self._token_usage_relay(),
         )
 
-        if outcome.error or outcome.text is None:
+        if outcome.error or outcome.value is None:
             logger.warning(
                 f"Call-tree stage failed for {root_name} "
                 f"(error={outcome.error}, iterations={outcome.iterations})"
             )
             return None
 
-        issues = self._parse_issue_list(outcome.text)
+        issues = self._parse_issue_list(outcome.value)
         seed_call_tree_summaries(
             self.session.knowledge_store,
             subject="code",
@@ -970,7 +976,7 @@ class CodePipeline:
             token_callback=self._token_usage_relay(),
         )
 
-        if outcome.error or outcome.text is None:
+        if outcome.error or outcome.value is None:
             logger.warning(
                 f"Call-tree context stage failed for {root_name} "
                 f"(error={outcome.error}, iterations={outcome.iterations}); "
@@ -978,16 +984,21 @@ class CodePipeline:
             )
             return None
 
-        prose = self._parse_additional_context(outcome.text)
+        prose = self._parse_additional_context(outcome.value)
         if prose and tree_signature:
             await self._save_ctree_context(tree_signature, {"additional_context": prose})
         return prose
 
     @staticmethod
-    def _parse_additional_context(text: str) -> Optional[str]:
-        """Extract the `additional_context` string from the Step-1 output text."""
+    def _parse_additional_context(outcome_value: Any) -> Optional[str]:
+        """Extract the `additional_context` string from the Step-1 output.
+
+        `outcome_value` is already the parsed, validated dict on the success
+        path; on the max-iterations soft-failure path it's the model's raw
+        text, parsed here as a last attempt.
+        """
         try:
-            value = json.loads(text)
+            value = coerce_outcome_value(outcome_value)
         except json.JSONDecodeError as exc:
             logger.warning(f"Call-tree context JSON decode failed: {exc}")
             return None
@@ -1122,15 +1133,16 @@ class CodePipeline:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _parse_context_bundle(text: str) -> Optional[Dict[str, Any]]:
+    def _parse_context_bundle(outcome_value: Any) -> Optional[Dict[str, Any]]:
         """Stage 4a output is supposed to be a dict with `primary_function`.
 
-        Stage spec's `extract_json` has already done the structural search;
-        this is just `json.loads` with array-unwrapping for the case where the
-        LLM emitted `[bundle]` instead of `bundle`.
+        `outcome_value` is already the parsed, validated dict on the success
+        path — the stage spec's `extract_json` did the structural search. On
+        the max-iterations soft-failure path it's the model's raw text; this
+        makes one more lenient attempt, including unwrapping `[bundle]`.
         """
         try:
-            value = json.loads(text)
+            value = coerce_outcome_value(outcome_value)
         except json.JSONDecodeError as exc:
             logger.warning(f"Stage 4a JSON decode failed: {exc}")
             return None
@@ -1149,14 +1161,14 @@ class CodePipeline:
         return value
 
     @staticmethod
-    def _parse_issue_list(text: str) -> List[Dict[str, Any]]:
-        """Parse a Stage-4b/call-tree LLM result text into a list of issue dicts.
+    def _parse_issue_list(outcome_value: Any) -> List[Dict[str, Any]]:
+        """Parse a Stage-4b/call-tree result into a list of issue dicts.
 
         Empty list is a valid result ("no defects"). Dict with `results` key
         is unwrapped (some prompts produce that shape).
         """
         try:
-            value = json.loads(text)
+            value = coerce_outcome_value(outcome_value)
         except json.JSONDecodeError as exc:
             logger.warning(f"Issue-list JSON decode failed: {exc}")
             return []
@@ -1241,6 +1253,19 @@ class CodePipeline:
                 or func_entry.get("context", {}).get("function_context")
             )
         try:
+            afilter_issues = getattr(self.issue_filter, "afilter_issues", None)
+            if afilter_issues is not None:
+                # Preferred path: an object (e.g. `UnifiedIssueFilter`) that
+                # can run Level 2/3 on this pipeline's shared session client
+                # instead of a private one spun up via `SyncStageRunner`.
+                return await afilter_issues(
+                    issues,
+                    function_context,
+                    llm=self.session.llm,
+                    rate_limiter=self.session.rate_limiter,
+                )
+            if inspect.iscoroutinefunction(self.issue_filter):
+                return await self.issue_filter(issues, function_context)
             return await asyncio.to_thread(self.issue_filter, issues, function_context)
         except Exception as exc:  # noqa: BLE001 — filter must never fail the run
             logger.warning(f"issue_filter raised; keeping unfiltered issues: {exc}")

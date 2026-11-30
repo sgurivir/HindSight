@@ -31,6 +31,7 @@ from hindsight.dedupers.common.issue_models import (
     AnalyzerIssue,
     DuplicateMatch,
 )
+from hindsight.dedupers.common.vector_store import VectorStore
 
 
 class TestSimilarityUtils:
@@ -446,8 +447,33 @@ class TestDuplicateMatch:
         match1 = DuplicateMatch("o1", "d1", 0.80, "semantic")
         match2 = DuplicateMatch("o2", "d2", 0.95, "semantic")
         match3 = DuplicateMatch("o3", "d3", 0.85, "semantic")
-        
+
         sorted_matches = sorted([match1, match2, match3])
         assert sorted_matches[0].similarity_score == 0.95
         assert sorted_matches[1].similarity_score == 0.85
         assert sorted_matches[2].similarity_score == 0.80
+
+
+class TestVectorStoreContextManager:
+    """VectorStore.__enter__/__exit__ close the store on every exit path."""
+
+    def test_closes_on_normal_exit(self):
+        store = VectorStore(ephemeral=True)
+        with store as entered:
+            assert entered is store
+            # Simulate a loaded client/collection so close() has something to clear.
+            store._client = Mock()
+            store._collection = Mock()
+        assert store._client is None
+        assert store._collection is None
+
+    def test_closes_on_exception(self):
+        store = VectorStore(ephemeral=True)
+        store._client = Mock()
+        store._collection = Mock()
+        with pytest.raises(RuntimeError):
+            with store:
+                raise RuntimeError("boom")
+        assert store._client is None
+        assert store._collection is None
+

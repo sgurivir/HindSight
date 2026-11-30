@@ -1,0 +1,9 @@
+CRITICAL: Your previous response did not contain a valid verdict.
+
+Respond with ONLY a JSON OBJECT containing a boolean `result`. `true` → issue is TRIVIAL (filter out); `false` → keep it.
+
+```json
+{ "result": true }
+```
+
+Your response MUST start with `{` and end with `}`. Return JSON ONLY.

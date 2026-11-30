@@ -10,6 +10,9 @@ import threading
 from pathlib import Path
 from clang import cindex
 
+# Deadline for the `brew --prefix llvm` lookup below.
+DEFAULT_BREW_LOOKUP_TIMEOUT_SECONDS = 10
+
 
 class Environment:
     """
@@ -27,12 +30,13 @@ class Environment:
         # MACOS - try brew
         try:
             prefix = subprocess.check_output(
-                ["brew", "--prefix", "llvm"], text=True, stderr=subprocess.DEVNULL
+                ["brew", "--prefix", "llvm"], text=True, stderr=subprocess.DEVNULL,
+                timeout=DEFAULT_BREW_LOOKUP_TIMEOUT_SECONDS,
             ).strip()
             candidate = Path(prefix) / "lib" / "libclang.dylib"
             if candidate.exists():
                 return str(candidate)
-        except (subprocess.CalledProcessError, FileNotFoundError):
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
             pass  # brew not available or llvm not installed via brew
 
         # macOS fallback

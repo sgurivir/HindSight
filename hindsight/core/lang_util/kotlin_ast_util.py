@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 import tree_sitter
-from tree_sitter_languages import get_language, get_parser
+from .tree_sitter_grammars import get_language, get_parser
 
 from ...utils.log_util import setup_default_logging
 
@@ -178,19 +178,17 @@ class KotlinASTUtil:
         for child in root_node.children:
             if child.type == "package_header":
                 for grandchild in child.children:
-                    if grandchild.type == "identifier":
+                    if grandchild.type == "qualified_identifier":
                         return self.get_node_text(grandchild, source_bytes)
         return ""
 
     def get_identifier_name(self, node: tree_sitter.Node, source_bytes: bytes) -> str:
         """Extract identifier name from a node."""
-        if node.type == "simple_identifier":
-            return self.get_node_text(node, source_bytes)
-        elif node.type == "type_identifier":
+        if node.type == "identifier":
             return self.get_node_text(node, source_bytes)
 
         for child in node.children:
-            if child.type in ["simple_identifier", "type_identifier"]:
+            if child.type == "identifier":
                 return self.get_node_text(child, source_bytes)
         return ""
 
@@ -248,9 +246,9 @@ class KotlinASTUtil:
                 # Handle different types of declarations
                 if node.type in ["class_declaration", "interface_declaration", "object_declaration"]:
                     name = None
-                    # Look for type_identifier in class declaration
+                    # Look for identifier in class declaration
                     for child in node.children:
-                        if child.type == "type_identifier":
+                        if child.type == "identifier":
                             name = self.get_node_text(child, source_bytes)
                             break
 
@@ -311,9 +309,9 @@ class KotlinASTUtil:
                 # Handle class/interface/object declarations
                 if node.type in ["class_declaration", "interface_declaration", "object_declaration"]:
                     class_name = None
-                    # Look for type_identifier in class declaration
+                    # Look for identifier in class declaration
                     for child in node.children:
-                        if child.type == "type_identifier":
+                        if child.type == "identifier":
                             class_name = self.get_node_text(child, source_bytes)
                             break
 
@@ -328,9 +326,9 @@ class KotlinASTUtil:
                 # Handle function declarations
                 elif node.type == "function_declaration":
                     func_name = None
-                    # Look for simple_identifier in function declaration
+                    # Look for identifier in function declaration
                     for child in node.children:
-                        if child.type == "simple_identifier":
+                        if child.type == "identifier":
                             func_name = self.get_node_text(child, source_bytes)
                             break
 
@@ -376,9 +374,9 @@ class KotlinASTUtil:
                 # Track current function context
                 if node.type == "function_declaration":
                     func_name = None
-                    # Look for simple_identifier in function declaration
+                    # Look for identifier in function declaration
                     for child in node.children:
-                        if child.type == "simple_identifier":
+                        if child.type == "identifier":
                             func_name = self.get_node_text(child, source_bytes)
                             break
                     if func_name:
@@ -387,9 +385,9 @@ class KotlinASTUtil:
                 # Track class context
                 if node.type in ["class_declaration", "interface_declaration", "object_declaration"]:
                     class_name = None
-                    # Look for type_identifier in class declaration
+                    # Look for identifier in class declaration
                     for child in node.children:
-                        if child.type == "type_identifier":
+                        if child.type == "identifier":
                             class_name = self.get_node_text(child, source_bytes)
                             break
                     if class_name:
@@ -401,13 +399,13 @@ class KotlinASTUtil:
 
                     # Try to extract the function name being called
                     for child in node.children:
-                        if child.type == "simple_identifier":
+                        if child.type == "identifier":
                             callee_name = self.get_node_text(child, source_bytes)
                             break
                         elif child.type == "navigation_expression":
                             # Handle method calls like object.method()
                             for nav_child in child.children:
-                                if nav_child.type == "simple_identifier":
+                                if nav_child.type == "identifier":
                                     # Get the last identifier (method name)
                                     callee_name = self.get_node_text(nav_child, source_bytes)
 
@@ -502,9 +500,9 @@ class KotlinASTUtil:
                 # Track class context
                 if node.type in ["class_declaration", "interface_declaration", "object_declaration"]:
                     class_name = None
-                    # Look for type_identifier in class declaration
+                    # Look for identifier in class declaration
                     for child in node.children:
-                        if child.type == "type_identifier":
+                        if child.type == "identifier":
                             class_name = self.get_node_text(child, source_bytes)
                             break
                     if class_name:
@@ -528,7 +526,7 @@ class KotlinASTUtil:
                         elif child.type == "variable_declaration":
                             # Extract property name
                             for grandchild in child.children:
-                                if grandchild.type == "simple_identifier":
+                                if grandchild.type == "identifier":
                                     property_name = self.get_node_text(grandchild, source_bytes)
                         elif child.type in ["integer_literal", "real_literal", "string_literal",
                                           "character_literal", "boolean_literal", "long_literal"]:
@@ -562,9 +560,9 @@ class KotlinASTUtil:
                 # Track current function context
                 if node.type == "function_declaration":
                     func_name = None
-                    # Look for simple_identifier in function declaration
+                    # Look for identifier in function declaration
                     for child in node.children:
-                        if child.type == "simple_identifier":
+                        if child.type == "identifier":
                             func_name = self.get_node_text(child, source_bytes)
                             break
                     if func_name:
@@ -574,9 +572,9 @@ class KotlinASTUtil:
                 # Track class context
                 if node.type in ["class_declaration", "interface_declaration", "object_declaration"]:
                     class_name = None
-                    # Look for type_identifier in class declaration
+                    # Look for identifier in class declaration
                     for child in node.children:
-                        if child.type == "type_identifier":
+                        if child.type == "identifier":
                             class_name = self.get_node_text(child, source_bytes)
                             break
                     if class_name:
@@ -592,11 +590,11 @@ class KotlinASTUtil:
 
                         # Parse navigation expression: object.property
                         if len(node.children) >= 3 and node.children[1].type == "navigation_suffix":
-                            if node.children[0].type == "simple_identifier":
+                            if node.children[0].type == "identifier":
                                 object_name = self.get_node_text(node.children[0], source_bytes)
                             # Look for the property name in the navigation suffix
                             for suffix_child in node.children[1].children:
-                                if suffix_child.type == "simple_identifier":
+                                if suffix_child.type == "identifier":
                                     property_name = self.get_node_text(suffix_child, source_bytes)
                                     break
 
@@ -616,7 +614,7 @@ class KotlinASTUtil:
                                 usage[current_function][constant_name] = actual_value
 
                     # Check for identifier references that might be constants
-                    elif node.type == "simple_identifier":
+                    elif node.type == "identifier":
                         identifier_name = self.get_node_text(node, source_bytes)
                         # Check if this looks like a constant (uppercase naming convention)
                         if identifier_name.isupper() and len(identifier_name) > 1:
@@ -667,7 +665,7 @@ class KotlinASTUtil:
                     constants[text] = value
                 except ValueError:
                     pass
-            elif node.type == "simple_identifier":
+            elif node.type == "identifier":
                 # Check if this is a constant reference (uppercase naming convention)
                 text = self.get_node_text(node, source_bytes)
                 if text.isupper() and len(text) > 1:

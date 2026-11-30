@@ -2,7 +2,6 @@
 
 import json
 import os
-import pkgutil
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -22,8 +21,8 @@ from ...utils.json_util import clean_json_response
 from ...utils.log_util import get_logger
 from ...utils.output_directory_provider import get_output_directory_provider
 from ...utils.line_number_util import has_line_number_prefix
+from .prompt_files import read_prompt_file, render_prompt_file
 from .fallback_prompts import (
-    FALLBACK_CODE_ANALYSIS_SYSTEM,
     FALLBACK_CONTEXT_COLLECTION_SYSTEM,
     FALLBACK_CONTEXT_COLLECTION_SHORT,
     FALLBACK_ANALYSIS_FROM_CONTEXT_SYSTEM,
@@ -32,33 +31,20 @@ from .fallback_prompts import (
 
 def _read_package_file(filename: str) -> Optional[str]:
     """
-    Read a file from the hindsight.core.prompts package using pkgutil.get_data.
-    This works both in development and when installed via pip.
+    Read a prompt file from the hindsight.core.prompts package, with its
+    include lines expanded. Returns None if the file cannot be read.
     """
     try:
-        data = pkgutil.get_data('hindsight.core.prompts', filename)
-        if data is not None:
-            return data.decode('utf-8')
-        else:
-            logger.warning(f"Package file {filename} not found")
-            return None
+        return read_prompt_file(filename)
     except Exception as e:
         logger.warning(f"Could not read package file {filename}: {e}")
         return None
 
 # File names for package resources
-SYSTEM_PROMPT_FILE = "systemPrompt.md"
-ANALYZE_SPECIFIC_FUNCTION_FILE = "analyzeSpecificFunctionSimple.md"
-ANALYZE_ENTIRE_FILE_FILE = "analyzeEntireFile.md"
 OUTPUT_REQUIREMENTS_FILE = "outputRequirements.md"
 OUTPUT_SCHEMA_FILE = "outputSchema.json"
-GENERIC_ISSUE_CATEGORY_FILE = "genericIssueCategory.md"
-DETAILED_ANALYSIS_PROCESS_FILE = "detailedAnalysisProcess.md"
-JSON_OUTPUT_GUIDANCE_FILE = "jsonOutputGuidance.md"
 CONTEXT_COLLECTION_PROCESS_FILE = "contextCollectionProcess.md"
 ANALYSIS_PROCESS_FILE = "analysisProcess.md"
-DIFF_CONTEXT_COLLECTION_PROCESS_FILE = "diffContextCollectionProcess.md"
-DIFF_ANALYSIS_PROCESS_FILE = "diffAnalysisProcess.md"
 CALL_TREE_ANALYSIS_PROCESS_FILE = "callTreeAnalysisProcess.md"
 CALL_TREE_CONTEXT_COLLECTION_PROCESS_FILE = "callTreeContextCollectionProcess.md"
 DIFF_CALL_TREE_ANALYSIS_PROCESS_FILE = "diffCallTreeAnalysisProcess.md"
@@ -108,51 +94,6 @@ class PromptBuilder:
             return None
 
     @staticmethod
-    def _extract_file_path_from_json(json_content: str) -> Optional[str]:
-        """
-        Extract file path from JSON content being analyzed.
-
-        Args:
-            json_content: JSON content string
-
-        Returns:
-            str: File path or None if not found
-        """
-        try:
-            data = json.loads(json_content)
-
-            # Try different possible keys for file path
-            file_path_keys = ['file', 'filePath', 'file_path', 'path', 'fileName', 'file_name']
-
-            for key in file_path_keys:
-                if key in data and data[key]:
-                    return data[key]
-
-            # Check in context if it exists (standard format)
-            if 'context' in data and isinstance(data['context'], dict):
-                for key in file_path_keys:
-                    if key in data['context'] and data['context'][key]:
-                        return data['context'][key]
-
-            # Check in function_context if it exists (new schema)
-            if 'function_context' in data and isinstance(data['function_context'], dict):
-                for key in file_path_keys:
-                    if key in data['function_context'] and data['function_context'][key]:
-                        return data['function_context'][key]
-
-            # Check in fileContext if it exists
-            if 'fileContext' in data and isinstance(data['fileContext'], dict):
-                for key in file_path_keys:
-                    if key in data['fileContext'] and data['fileContext'][key]:
-                        return data['fileContext'][key]
-
-            return None
-
-        except (json.JSONDecodeError, KeyError, TypeError) as e:
-            logger.debug(f"Could not extract file path from JSON: {e}")
-            return None
-
-    @staticmethod
     def _extract_invoking_file_paths(json_content: str) -> List[str]:
         """
         Extract all file paths from invoking functions in the JSON content.
@@ -198,46 +139,6 @@ class PromptBuilder:
             return []
 
     @staticmethod
-    def _build_summary_context(file_summary: str = None, dir_summary: str = None, invoking_dir_summaries: Dict[str, str] = None) -> str:
-        """
-        Build summary context section for the prompt.
-
-        Args:
-            file_summary: File summary content
-            dir_summary: Directory summary content for the primary file
-            invoking_dir_summaries: Dictionary mapping directory names to their summaries
-
-        Returns:
-            str: Formatted summary context
-        """
-        if not file_summary and not dir_summary and not invoking_dir_summaries:
-            return ""
-
-        context = "\n\n## CONTEXTUAL SUMMARIES\n\n"
-        context += "The following summaries provide context about the files and directories being analyzed:\n\n"
-
-        if file_summary:
-            context += "### File Summary\n\n"
-            context += f"{file_summary}\n\n"
-
-        if dir_summary:
-            context += "### Primary Directory Summary\n\n"
-            context += f"{dir_summary}\n\n"
-
-        if invoking_dir_summaries:
-            context += "### Related Directory Summaries\n\n"
-            context += "The following directories contain functions that are invoked by the code being analyzed:\n\n"
-
-            for dir_name, summary in invoking_dir_summaries.items():
-                context += f"#### Directory: {dir_name}\n\n"
-                context += f"{summary}\n\n"
-
-        context += "Use this contextual information to better understand the code's purpose, dependencies, and relationships across the codebase.\n\n"
-        context += "---\n"
-
-        return context
-
-    @staticmethod
     def _load_project_summary() -> Optional[str]:
         """
         Load project summary - functionality removed.
@@ -247,54 +148,6 @@ class PromptBuilder:
         """
         # Summary functionality removed - ProjectSummaryGenerator no longer used
         return None
-
-    @staticmethod
-    def build_system_prompt(config: Dict[str, Any], user_provided_prompts: List[str] = None) -> str:
-        """
-        Build the system prompt by reading from systemPrompt.md
-
-        Args:
-            config: Configuration dictionary containing all settings including project information
-            user_provided_prompts: Optional list of user-provided prompts to append to the system prompt
-
-        Returns:
-            str: Complete system prompt with project context, analysis scope, and user-provided prompts
-        """
-        try:
-            # Extract analysis settings from config
-            project_name = config.get("project_name")
-            project_description = config.get("description")
-
-            system_content = _read_package_file(SYSTEM_PROMPT_FILE)
-            system_prompt = system_content if system_content is not None else ""
-
-            # Project summary functionality removed - no longer using ProjectSummaryGenerator
-
-            system_prompt += "\n\n## Project Context\n\n"
-            system_prompt += f"**Project Name**: {project_name}\n\n"
-            system_prompt += f"**Project Description**: {project_description}\n\n"
-            system_prompt += "Use this project context to better understand the codebase and provide more relevant analysis."
-            system_prompt += "\n\n## Analysis Scope\n"
-
-            # Add generic issue categories
-            generic_content = _read_package_file(GENERIC_ISSUE_CATEGORY_FILE)
-            if generic_content is not None:
-                system_prompt += f"\n\n{generic_content}\n\n"
-            else:
-                logger.warning(f"{GENERIC_ISSUE_CATEGORY_FILE} not found")
-
-            # Add user-provided prompts if available
-            if user_provided_prompts and any(prompt.strip() for prompt in user_provided_prompts):
-                system_prompt += "\n\n## Additional User Instructions\n\n"
-                for i, prompt in enumerate(user_provided_prompts, 1):
-                    if prompt.strip():
-                        system_prompt += f"{i}. {prompt.strip()}\n\n"
-                system_prompt += "Please incorporate these additional instructions into your analysis while maintaining the standard analysis quality and format."
-
-            return system_prompt
-
-        except FileNotFoundError:
-            return FALLBACK_CODE_ANALYSIS_SYSTEM
 
     @staticmethod
     def _convert_json_to_comment_format(json_content: str, merged_functions_data: Optional[Dict[str, Any]] = None, merged_data_types_data: Optional[Dict[str, Any]] = None, merged_call_graph_data: Optional[Dict[str, Any]] = None, repo_path: Optional[str] = None) -> str:
@@ -646,151 +499,6 @@ class PromptBuilder:
             return json_content
 
     @staticmethod
-    def _apply_code_context_pruning(content: str) -> str:
-        """
-        Apply CodeContextPruner to clean up code content by removing comments.
-
-        Args:
-            content: Content to prune (can be JSON string or plain text)
-
-        Returns:
-            str: Pruned content with comments removed
-        """
-        try:
-            # Try to parse as JSON first to see if it contains code content
-            try:
-                data = json.loads(content)
-                # If it's JSON, we need to prune code content within it
-                # Look for common code content fields and prune them
-                if isinstance(data, dict):
-                    # Common fields that might contain code
-                    code_fields = ['code', 'content', 'fileContent', 'sourceCode', 'body']
-                    for field in code_fields:
-                        if field in data and isinstance(data[field], str):
-                            # Apply pruning to code content
-                            data[field] = CodeContextPruner.prune_comments_simple(data[field])
-
-                    # Also check nested structures
-                    def prune_nested_code(obj):
-                        if isinstance(obj, dict):
-                            for key, value in obj.items():
-                                if isinstance(value, str) and any(keyword in key.lower() for keyword in ['code', 'content', 'source', 'body']):
-                                    obj[key] = CodeContextPruner.prune_comments_simple(value)
-                                elif isinstance(value, (dict, list)):
-                                    prune_nested_code(value)
-                        elif isinstance(obj, list):
-                            for item in obj:
-                                if isinstance(item, (dict, list)):
-                                    prune_nested_code(item)
-
-                    prune_nested_code(data)
-                    return json.dumps(data, ensure_ascii=False, indent=2)
-                else:
-                    # If it's not a dict, return as-is
-                    return content
-            except json.JSONDecodeError:
-                # If it's not JSON, treat as plain text and prune if it looks like code
-                if any(indicator in content for indicator in ['#include', 'import ', 'function ', 'class ', '{', '}', '//', '/*']):
-                    return CodeContextPruner.prune_comments_simple(content)
-                else:
-                    return content
-        except Exception as e:
-            logger.debug(f"Error applying code context pruning: {e}")
-            return content
-
-    @staticmethod
-    def build_user_prompt(
-        json_content: str,
-        analysis_type: str = "specific_function",
-        find_generic_issues: bool = True,
-        repo_path: str = None,
-        merged_functions_data: Optional[Dict[str, Any]] = None,
-        merged_data_types_data: Optional[Dict[str, Any]] = None,
-        merged_call_graph_data: Optional[Dict[str, Any]] = None
-    ) -> str:
-        """
-        Build the user prompt for analysis
-
-        Args:
-            json_content: JSON content to analyze
-            analysis_type: Type of analysis ("specific_function" or "entire_file")
-            find_generic_issues: Whether to find generic issues
-            repo_path: Repository path to determine temp directory location
-            merged_functions_data: Pre-loaded merged functions data (optional)
-            merged_data_types_data: Pre-loaded merged data types data (optional)
-
-        Returns:
-            str: Complete user prompt
-        """
-        try:
-            # Apply CodeContextPruner to clean up code content by default
-            pruned_json_content = PromptBuilder._apply_code_context_pruning(json_content)
-
-            # Large file handling removed - no longer using summaries
-            # Just use the pruned content as-is
-
-            # Convert JSON to comment-based format
-            comment_based_content = PromptBuilder._convert_json_to_comment_format(pruned_json_content, merged_functions_data, merged_data_types_data, merged_call_graph_data, repo_path)
-
-            # Extract file path from JSON to load summaries
-            file_path = PromptBuilder._extract_file_path_from_json(pruned_json_content)
-            file_summary = None
-            dir_summary = None
-            invoking_dir_summaries = {}
-
-            if file_path:
-                logger.info(f"Extracted file path from JSON: {file_path}")
-            else:
-                logger.warning(f"Could not extract file path from JSON - summaries will not be loaded. JSON content: {pruned_json_content}")
-
-            # Summary functionality removed - no longer loading file summaries
-            file_summary = None
-            dir_summary = None
-            invoking_dir_summaries = {}
-
-            # Determine which template to use
-            if analysis_type == "entire_file":
-                template_file = ANALYZE_ENTIRE_FILE_FILE
-            else:
-                template_file = ANALYZE_SPECIFIC_FUNCTION_FILE
-
-            # Read the template
-            template_content = _read_package_file(template_file)
-            if template_content is None:
-                raise FileNotFoundError(f"Template file not found: {template_file}")
-
-            # Build summary context with invoking directory summaries
-            summary_context = PromptBuilder._build_summary_context(file_summary, dir_summary, invoking_dir_summaries)
-
-            # Replace placeholder with comment-based content instead of JSON
-            user_prompt = template_content.replace("{json_content}", comment_based_content)
-
-            # Insert summary context before the code content if available
-            if summary_context:
-                # Find where to insert the summary context (before the code section)
-                code_marker = "// Code to ANALYZE"
-                if code_marker in user_prompt:
-                    user_prompt = user_prompt.replace(code_marker, summary_context + code_marker)
-                    logger.info(f"Inserted summary context into prompt before '{code_marker}' marker")
-                else:
-                    # Fallback: add at the beginning
-                    user_prompt = summary_context + user_prompt
-                    logger.info("Inserted summary context at the beginning of prompt (fallback)")
-            else:
-                logger.info("No summary context to insert - proceeding without contextual summaries")
-
-            # Enhanced prompts functionality removed - no scope limitation needed
-
-            return user_prompt
-
-        except FileNotFoundError as e:
-            logger.error(f"Template file not found: {e}")
-            # Use comment-based format even in fallback
-            pruned_content = PromptBuilder._apply_code_context_pruning(json_content)
-            comment_based_fallback = PromptBuilder._convert_json_to_comment_format(pruned_content, merged_functions_data, merged_data_types_data, merged_call_graph_data, repo_path)
-            return f"// Code to ANALYZE\n\n{comment_based_fallback}"
-
-    @staticmethod
     def build_output_requirements() -> str:
         """
         Build the output requirements section with schema replacement
@@ -817,67 +525,6 @@ class PromptBuilder:
         except FileNotFoundError as e:
             logger.error(f"Output requirements file not found: {e}")
             return "## Output Requirements\n\nReturn valid JSON array of issues."
-
-    @staticmethod
-    def build_json_output_guidance() -> str:
-        """
-        Build the JSON output guidance message for when LLM fails to provide valid JSON.
-        This is used as a follow-up prompt to enforce strict JSON output.
-
-        Returns:
-            str: JSON output guidance prompt
-        """
-        try:
-            guidance_content = _read_package_file(JSON_OUTPUT_GUIDANCE_FILE)
-            if guidance_content is None:
-                raise FileNotFoundError(f"JSON output guidance file not found: {JSON_OUTPUT_GUIDANCE_FILE}")
-            return guidance_content
-        except FileNotFoundError as e:
-            logger.error(f"JSON output guidance file not found: {e}")
-            return "Please provide your analysis results as a valid JSON array starting with [ and ending with ]."
-
-    @staticmethod
-    def build_complete_prompt(
-        json_content: str,
-        analysis_type: str = "specific_function",
-        config: Dict[str, Any] = None,
-        merged_functions_data: Optional[Dict[str, Any]] = None,
-        merged_data_types_data: Optional[Dict[str, Any]] = None,
-        merged_call_graph_data: Optional[Dict[str, Any]] = None,
-        user_provided_prompts: List[str] = None
-    ) -> tuple[str, str]:
-        """
-        Build complete system and user prompts for analysis
-
-        Args:
-            json_content: JSON content to analyze
-            analysis_type: Type of analysis ("specific_function" or "entire_file")
-            config: Configuration dictionary containing all settings including project information
-            merged_functions_data: Pre-loaded merged functions data (optional)
-            merged_data_types_data: Pre-loaded merged data types data (optional)
-            merged_call_graph_data: Pre-loaded merged call graph data (optional)
-            user_provided_prompts: Optional list of user-provided prompts to include in system prompt
-
-        Returns:
-            tuple[str, str]: (system_prompt, user_prompt)
-        """
-        # Build system prompt with user-provided prompts
-        system_prompt = PromptBuilder.build_system_prompt(config, user_provided_prompts)
-
-        # Add output requirements to system prompt
-        output_requirements = PromptBuilder.build_output_requirements()
-
-        # Build user prompt
-        find_generic_issues = True  # Always find generic issues by default
-        repo_path = config.get('path_to_repo', os.getcwd()) if config else os.getcwd()
-
-        # Enhanced prompts functionality removed - no scope limitation needed
-
-        user_prompt = PromptBuilder.build_user_prompt(json_content, analysis_type, find_generic_issues, repo_path, merged_functions_data, merged_data_types_data, merged_call_graph_data)
-        complete_user_prompt = user_prompt + "\n\n" + output_requirements
-
-        return system_prompt, complete_user_prompt
-
 
     @staticmethod
     def determine_analysis_type(json_content: str) -> str:
@@ -1203,23 +850,12 @@ class PromptBuilder:
             # when small) so the LLM doesn't have to re-fetch them via tools.
             PromptBuilder._enrich_tree_data_types(tree_dict)
 
-            user_prompt = (
-                "## Call Tree for Analysis\n\n"
-                f"**Root function**: `{root_function}` in `{root_file}`\n"
-                f"**Nodes in tree**: {node_count}\n\n"
-                "The JSON below contains the entire call tree to analyze. Line numbers in "
-                "`source` fields are original source-file line numbers — cite them directly. "
-                "Nodes without a `source` field are stubs — fetch them with "
-                "`getFileContentByLines` if you need their body to confirm a defect. "
-                "Each node's `data_types` lists the types it references, with definition "
-                "sites (`locations[*].file`, `start_line`, `end_line`) and inline `code` "
-                "for small types.\n\n"
-                "```json\n"
-                f"{json.dumps(tree_dict, indent=2, ensure_ascii=False)}\n"
-                "```\n\n"
-                "Analyze the tree using the cross-function reporting rubric in the system "
-                "prompt. Return ONLY a JSON array of issue objects, starting with `[` and "
-                "ending with `]`. If no defects meet the rubric, return exactly `[]`."
+            user_prompt = render_prompt_file(
+                "callTreeAnalysisUser.md",
+                root_function=root_function,
+                root_file=root_file,
+                node_count=node_count,
+                tree_json=json.dumps(tree_dict, indent=2, ensure_ascii=False),
             )
 
             collected_block = PromptBuilder._format_additional_context(additional_context)
@@ -1293,25 +929,13 @@ class PromptBuilder:
             node_count = (tree_dict.get("stats") or {}).get("node_count", "?")
             n_changed_files = len((diff_context or {}).get("all_changed_files", []) or [])
 
-            user_prompt = (
-                "## Diff Call Tree for Analysis\n\n"
-                f"**Root (highest modified function in this chain)**: `{root_function}` in `{root_file}`\n"
-                f"**Nodes in tree**: {node_count}\n"
-                f"**Changed files in commit**: {n_changed_files}\n\n"
-                "The JSON below contains the call tree (with diff-marked source) and the "
-                "diff context. Lines beginning with `+ ` were added, `- ` were removed, "
-                "`  ` are unchanged context. Cite original source line numbers in your output. "
-                "Nodes without a `source` field are stubs — fetch them with "
-                "`getFileContentByLines` if you need their body to confirm a defect. "
-                "Each node's `data_types` lists the types it references, with definition "
-                "sites (`locations[*].file`, `start_line`, `end_line`) and inline `code` "
-                "for small types.\n\n"
-                "```json\n"
-                f"{json.dumps(bundle, indent=2, ensure_ascii=False)}\n"
-                "```\n\n"
-                "Apply the diff-mode rubric (defect must be on a changed line OR reached by "
-                "changed code, AND must affect an in-tree caller). Return ONLY a JSON array "
-                "of issue objects. If nothing qualifies, return exactly `[]`."
+            user_prompt = render_prompt_file(
+                "diffCallTreeAnalysisUser.md",
+                root_function=root_function,
+                root_file=root_file,
+                node_count=node_count,
+                n_changed_files=n_changed_files,
+                bundle_json=json.dumps(bundle, indent=2, ensure_ascii=False),
             )
 
             logger.info(

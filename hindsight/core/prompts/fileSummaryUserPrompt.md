@@ -1,8 +1,8 @@
-Please analyze the file '{relative_path}' and provide a 2-3 line summary of what it does.
+Analyze the file '{relative_path}'. Write a 2-3 line summary of what it does.
 
-Use the available tools to read the file contents and understand its purpose. Focus on:
-1. What the file's primary function or purpose is
-2. Key components it contains (classes, functions, configurations, etc.)
+Use the available tools to read the file contents and find its purpose. Focus on:
+1. The file's primary function or purpose
+2. The key components it contains (classes, functions, configurations, and so on)
 3. How it fits into the broader codebase
 
 File to analyze: {relative_path}

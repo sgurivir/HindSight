@@ -324,10 +324,14 @@ async def test_cache_hit_skips_llm(session_and_sink, tmp_path):
 @pytest.mark.asyncio
 async def test_per_function_failure_isolated(session_and_sink):
     session, sink, pub = session_and_sink
-    # longFoo's 4a returns garbage; longBar succeeds.
+    # One function's 4a returns garbage, the other a valid bundle. Both
+    # functions run concurrently, so which one gets which queued response is
+    # a race (the fake routes by arrival order, not by function identity) —
+    # assert on the invariant (exactly one fails, the other publishes) rather
+    # than hardcoding which named function wins the race.
     fake = FakeLLM(
         context_responses=["this is not JSON at all", _bundle_for("longBar")],
-        analysis_responses=["[]"],  # only bar gets to 4b
+        analysis_responses=["[]"],  # only the surviving function gets to 4b
     )
     session.llm = fake
 
@@ -343,8 +347,11 @@ async def test_per_function_failure_isolated(session_and_sink):
     assert summary.failed == 1
     assert summary.error is None  # outer run still OK
     assert len(failure_events) == 1
-    # The bar function published; foo did not.
-    assert [a["function"] for a in pub.added] == ["longBar"]
+    # The function that failed did not publish; the other one did.
+    failed_function = failure_events[0].function_name
+    published_functions = [a["function"] for a in pub.added]
+    assert published_functions != [failed_function]
+    assert set(published_functions) | {failed_function} == {"longFoo", "longBar"}
 
 
 # ----------------------------------------------------------------------

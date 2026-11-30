@@ -1,0 +1,12 @@
+
+# Code analyzers
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ python  -m hindsight.analyzers.code_analyzer  --config hindsight/example_configs/repo_analysis/any.json --repo ~/my_src/funwithai/Puzzle8 
+
+
+# Data flow analyzers
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ python  -m hindsight.analyzers.data_flow_analyzer --config hindsight/example_configs/repo_analysis/any.json --repo /Users/sgurivireddy/my_src/funwithai/Puzzle8
+
+ python  -m hindsight.analyzers.data_flow_analyzer --config hindsight/example_configs/repo_analysis/any.json --repo /Users/sgurivireddy/my_src/funwithai/Puzzle8 --check-vulnerabilities
+

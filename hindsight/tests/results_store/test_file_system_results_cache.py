@@ -21,6 +21,43 @@ sys.path.insert(0, str(project_root))
 from hindsight.results_store.file_system_results_cache import FileSystemResultsCache
 
 
+class TestFileSystemResultsCacheNoTimeoutContext:
+    """The fake `_timeout_context` (a `threading.Timer` that never actually
+    interrupted the lookup) was removed; `has_result`/`get_existing_result`
+    still accept `timeout_seconds` for interface compatibility but no longer
+    depend on it."""
+
+    def test_timeout_context_attribute_removed(self, temp_dir):
+        cache = FileSystemResultsCache(temp_dir)
+        assert not hasattr(cache, '_timeout_context')
+
+    def test_has_result_found_regardless_of_timeout_value(self, temp_dir, sample_code_analysis_result):
+        cache = FileSystemResultsCache(temp_dir)
+        cache.initialize_for_repo('test-repo')
+        cache.on_result_added('test-id', sample_code_analysis_result)
+
+        assert cache.has_result(
+            sample_code_analysis_result['file_path'],
+            sample_code_analysis_result['function'],
+            sample_code_analysis_result['checksum'],
+            timeout_seconds=0.0,
+        ) is True
+
+    def test_get_existing_result_found_regardless_of_timeout_value(self, temp_dir, sample_code_analysis_result):
+        cache = FileSystemResultsCache(temp_dir)
+        cache.initialize_for_repo('test-repo')
+        cache.on_result_added('test-id', sample_code_analysis_result)
+
+        result = cache.get_existing_result(
+            sample_code_analysis_result['file_path'],
+            sample_code_analysis_result['function'],
+            sample_code_analysis_result['checksum'],
+            timeout_seconds=0.0,
+        )
+        assert result is not None
+        assert result['function'] == sample_code_analysis_result['function']
+
+
 class TestFileSystemResultsCacheInit:
     """Tests for FileSystemResultsCache initialization."""
 

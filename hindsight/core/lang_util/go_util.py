@@ -12,7 +12,7 @@ import json
 import logging
 import sys
 import tree_sitter
-from tree_sitter_languages import get_language, get_parser
+from .tree_sitter_grammars import get_language, get_parser
 
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple, Any

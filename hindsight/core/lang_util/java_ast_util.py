@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Dict, List, Set, Optional
 
 import tree_sitter
-from tree_sitter_languages import get_language, get_parser
+from .tree_sitter_grammars import get_language, get_parser
 
 from hindsight.utils.log_util import setup_default_logging
 

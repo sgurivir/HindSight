@@ -477,17 +477,17 @@ class LLMBasedDirectoryClassifier(DirectoryClassifier):
         Returns:
             str: System prompt for LLM, or empty string if prompt file not found
         """
-        prompt_file = Path(__file__).parent.parent / "core" / "prompts" / "directoryAnalysis.md"
-        with open(prompt_file, 'r', encoding='utf-8') as f:
-            content = f.read()
-            # Extract content after the header (skip the "# Directory Analysis System Prompt" line)
-            lines = content.split('\n')
-            start_idx = 0
-            for i, line in enumerate(lines):
-                if line.strip() and not line.startswith('#'):
-                    start_idx = i
-                    break
-            return '\n'.join(lines[start_idx:]).strip()
+        from ..core.prompts.prompt_files import read_prompt_file
+
+        content = read_prompt_file("directoryAnalysis.md")
+        # Extract content after the header (skip the "# Directory Analysis System Prompt" line)
+        lines = content.split('\n')
+        start_idx = 0
+        for i, line in enumerate(lines):
+            if line.strip() and not line.startswith('#'):
+                start_idx = i
+                break
+        return '\n'.join(lines[start_idx:]).strip()
 
     def _create_user_prompt(self, subdirectories: List[str], 
                             directory_contents: Dict[str, List[str]], 
@@ -556,6 +556,12 @@ class LLMBasedDirectoryClassifier(DirectoryClassifier):
         """
         from pathlib import Path
         from ..llm.bedrock import check_token_limit
+        # `one_shot_json_sync` (not an async session call) is intentional here:
+        # directory classification runs once, before `AnalysisSession` (and its
+        # pooled `AsyncLLMClient`) exists, to decide what the session should
+        # even analyze. There is no session client yet to share, so a
+        # one-shot client for this single call is the simplest correct option
+        # (see docs/ANALYZER_LLM_INFRA_REMEDIATION_PLAN.md Phase 2.2).
         from ..llm.sync_bridge import one_shot_json_sync
         from ..utils.log_util import get_logger
 
@@ -889,7 +895,9 @@ class LLMBasedDirectoryClassifier(DirectoryClassifier):
             
             chunk_tree = "\n".join(chunk_tree_lines)
 
-            # Analyze this chunk
+            # Analyze this chunk. `one_shot_json_sync` is intentional: see the
+            # comment in `analyze_directories` — this runs before any
+            # `AnalysisSession` exists, so there is no session client to share.
             try:
                 from ..llm.sync_bridge import one_shot_json_sync
 
