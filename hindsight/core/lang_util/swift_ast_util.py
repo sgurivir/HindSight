@@ -1022,9 +1022,10 @@ class SwiftASTUtil:
 
             return node
 
-        # Build all root nodes first
+        # Build all root nodes first. Include every defined function, not only callers: functions
+        # whose calls could not be resolved, and leaf functions, must still be graph nodes.
         all_root_nodes = []
-        for caller in sorted(adjacency.keys()):
+        for caller in sorted(set(adjacency.keys()) | set(definitions_map.keys())):
             root_node = build_node(caller, 0, seen={caller})
             if root_node is not None:
                 all_root_nodes.append(root_node)

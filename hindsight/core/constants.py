@@ -71,6 +71,8 @@ SPINDUMP_ANALYZER_RATE_WINDOW_SECONDS = LLM_PROVIDER_RATE_WINDOW_SECONDS  # Lega
 PATH_DISCOVERY_MAX_DEPTH = 10  # Maximum hops from source to sink
 PATH_DISCOVERY_MAX_PATHS_PER_PAIR = 3  # Maximum paths per (source, sink) pair
 PATH_DISCOVERY_MAX_TOTAL_PATHS = 5000  # Hard cap on total candidate paths
+PATH_DISCOVERY_MAX_EXPANSIONS_PER_SOURCE = 200_000  # Cap on partial paths explored per source (bounds BFS cost)
+PROTOCOL_EDGES_MAX_FAN_OUT = 30  # Skip a protocol call site with more conforming implementations than this
 
 # Flow vulnerability analysis constants (CWE anti-pattern detection)
 FLOW_VULN_RATE_LIMIT = 40  # Maximum LLM requests per minute
@@ -87,6 +89,11 @@ AST_GENERATION_TIMEOUT_SECS = 3600  # Timeout for AST generation subprocess (1 h
 AST_DEFAULT_PARALLEL_ENABLED = True  # Enable parallel processing by default
 AST_DEFAULT_MAX_WORKERS = 4  # Default number of worker processes
 AST_MIN_FILES_FOR_PARALLEL = 10  # Minimum files required to use parallel processing
+
+# AST clang diagnostics reporting
+AST_CLANG_ERRORS_PER_FILE_KEPT = 5  # Error messages kept per file in call graph worker results
+AST_CLANG_ERROR_FILES_WARN_PERCENT = 10  # Warn when more than this % of files have clang errors
+AST_CLANG_ERROR_FILES_LOGGED = 20  # Files with the most clang errors listed in the run summary
 
 # Directory constants
 REPO_IQ_ARTIFACTS_DIR = "llm_artifacts"

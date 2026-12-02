@@ -247,5 +247,43 @@ class TestPathDiscoveryAuthPassthrough(unittest.TestCase):
         self.assertEqual(flows[0]["path"], ["src", "doWork", "sqlExec"])
 
 
+class TestPathDiscoveryExplorationBounds(unittest.TestCase):
+
+    def test_dead_end_branches_are_not_explored(self):
+        """Callees that cannot reach a sink are pruned, so they don't use up the expansion cap."""
+        g = CallGraph()
+        g.add_edge("S", "K")
+        for i in range(50):
+            g.add_edge("S", f"dead{i}")
+            g.add_edge(f"dead{i}", f"deeper{i}")
+        # Only S and K need expanding; without pruning the 50 dead branches would hit the cap
+        pd = PathDiscovery(g, max_path_depth=10, max_expansions_per_source=2)
+        flows = pd.discover_paths({"S"}, {"K": "memory_operation"})
+        self.assertEqual([f["path"] for f in flows], [["S", "K"]])
+        self.assertEqual(pd.truncated_sources, [])
+
+    def test_expansion_cap_truncates_and_records_source(self):
+        g = _build_wide_graph()
+        # S → Fi → K needs 1 + 10 + 10 expansions; cap well below that
+        pd = PathDiscovery(g, max_path_depth=10, max_paths_per_pair=10, max_expansions_per_source=5)
+        flows = pd.discover_paths({"S"}, {"K": "database_write"})
+        self.assertLess(len(flows), 10)
+        self.assertEqual(pd.truncated_sources, ["S"])
+
+    def test_default_cap_does_not_truncate_small_graphs(self):
+        g = _build_wide_graph()
+        pd = PathDiscovery(g, max_path_depth=10, max_paths_per_pair=10)
+        flows = pd.discover_paths({"S"}, {"K": "database_write"})
+        self.assertEqual(len(flows), 10)
+        self.assertEqual(pd.truncated_sources, [])
+
+    def test_truncated_sources_reset_between_runs(self):
+        g = _build_wide_graph()
+        pd = PathDiscovery(g, max_path_depth=10, max_paths_per_pair=10, max_expansions_per_source=5)
+        pd.discover_paths({"S"}, {"K": "database_write"})
+        pd.discover_paths({"F0"}, {"K": "database_write"})
+        self.assertEqual(pd.truncated_sources, [])
+
+
 if __name__ == "__main__":
     unittest.main()

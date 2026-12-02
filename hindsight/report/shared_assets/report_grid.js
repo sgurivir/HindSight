@@ -1,4 +1,4 @@
-/* Shared JavaScript of the template-based Hindsight reports: escaping and formatting
+/* Shared JavaScript of the template-based HTML reports: escaping and formatting
    helpers, copy to clipboard, the directory sidebar and the paginated tile grid.
    Inlined into each report by shared_assets.apply_shared_assets().
 

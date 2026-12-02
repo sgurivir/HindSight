@@ -32,7 +32,10 @@ functions, and issues located in an excluded file are not reported.
 `max_new_flows` (`--num-data-flows-to-analyze`) caps the Phase 7 units of work
 that have no usable cached result, across all batches. A batch checks its units
 checked in an earlier run plus new ones while the cap allows, and writes
-contracts only for those, so the cap also bounds the contract work.
+contracts only for those, so the cap also bounds the contract work. When it is
+set, it is the only limit on new work: the work-unit and contract-function caps
+are lifted, and the data-item cap is widened until the plan holds
+`max_new_flows` units not checked in an earlier run (or every data item is in).
 
 With a knowledge toolset, every LLM phase can call `lookup_knowledge` and
 `store_knowledge` (see `data_flow/knowledge_toolset.py`).
@@ -54,7 +57,7 @@ import asyncio
 import logging
 import os
 from dataclasses import dataclass, field
-from typing import Any, AsyncContextManager, Callable, Dict, List, Optional
+from typing import Any, AsyncContextManager, Callable, Dict, List, Optional, Set, Tuple
 
 from ....core.constants import (
     INTERNAL_FLOW_BATCH_SIZE,
@@ -67,9 +70,11 @@ from ....core.constants import (
     INTERNAL_FLOW_RATE_LIMIT,
     INTERNAL_FLOW_RETRY_BACKOFF_SECONDS,
     LLM_PROVIDER_RATE_WINDOW_SECONDS,
+    PROTOCOL_EDGES_MAX_FAN_OUT,
 )
 from ....core.lang_util.call_graph_util import CallGraph, load_call_graph_from_json
 from ....llm.rate_limit import AsyncRateLimiter
+from ..protocol_edges import add_protocol_edges
 from ..selector_edges import add_selector_edges
 from . import artifacts
 from .data_flow_graph import DataFlowGraph
@@ -99,7 +104,10 @@ class InternalFlowSettings:
     retry_backoff_seconds: float = INTERNAL_FLOW_RETRY_BACKOFF_SECONDS
     min_report_confidence: float = INTERNAL_FLOW_MIN_REPORT_CONFIDENCE
     confirmed_confidence: float = INTERNAL_FLOW_CONFIRMED_CONFIDENCE
+    # Same key as Step 6, so both analyses build the same call graph
+    protocol_edges_max_fan_out: int = PROTOCOL_EDGES_MAX_FAN_OUT
     # Most units of work without a cached result to check in one run; None means no limit.
+    # When set, max_work_units and max_functions do not apply and max_data_items is only a starting point.
     max_new_flows: Optional[int] = None
 
     @classmethod
@@ -113,6 +121,7 @@ class InternalFlowSettings:
             max_work_units=int(config.get("internal_flow_max_work_units", INTERNAL_FLOW_MAX_WORK_UNITS)),
             batch_size=int(config.get("internal_flow_batch_size", INTERNAL_FLOW_BATCH_SIZE)),
             include_items=list(config.get("internal_flow_include_items", []) or []),
+            protocol_edges_max_fan_out=int(config.get("protocol_edges_max_fan_out", PROTOCOL_EDGES_MAX_FAN_OUT)),
         )
 
 
@@ -186,8 +195,6 @@ class InternalFlowPipeline:
         index = await self._extract_state_accesses()
         call_graph = await self._build_call_graph()
         graph = await self._build_data_flow_graph(call_graph, index)
-        prioritized = await self._prioritize_data_items(graph)
-        plan = await self._plan_work_units(graph, prioritized)
 
         rate_limiter = AsyncRateLimiter(
             max_requests=self.settings.rate_limit, window_seconds=LLM_PROVIDER_RATE_WINDOW_SECONDS
@@ -202,6 +209,8 @@ class InternalFlowPipeline:
                 verifier=self._verifier(navigation, llm_request_fn, rate_limiter),
                 contracts=contracts,
             )
+            # Planned after the checker exists so the plan can count the units checked in earlier runs.
+            prioritized, plan = await self._prioritize_and_plan(graph, batch_run.checker.analyzed_unit_keys())
             await self._run_batches(graph, prioritized, plan, batch_run)
             if not llm.opened:
                 self.logger.info("All LLM results were reused from earlier runs; no LLM request was made")
@@ -240,6 +249,10 @@ class InternalFlowPipeline:
         def _build() -> CallGraph:
             call_graph = load_call_graph_from_json(self.call_graph_data)
             add_selector_edges(call_graph, self.call_graph_data, self.repo_path)
+            add_protocol_edges(
+                call_graph, self.call_graph_data, self.repo_path,
+                fan_out_cap=self.settings.protocol_edges_max_fan_out,
+            )
             return call_graph
 
         return await asyncio.to_thread(_build)
@@ -253,13 +266,39 @@ class InternalFlowPipeline:
         self.logger.info(f"  Output: {path}")
         return graph
 
-    async def _prioritize_data_items(self, graph: DataFlowGraph) -> List[Dict[str, Any]]:
+    async def _prioritize_and_plan(
+        self, graph: DataFlowGraph, analyzed_keys: Set[str]
+    ) -> Tuple[List[Dict[str, Any]], WorkUnitPlan]:
+        """
+        Prioritize the data items and plan the units of work.
+
+        Without `max_new_flows`, the data-item and work-unit caps of the settings
+        apply. With it, `max_new_flows` is the only limit: the plan has no work-unit
+        cap, and the data-item cap doubles until the plan holds `max_new_flows`
+        units not in `analyzed_keys` (or every data item is in). Items are taken
+        in score order, so the units of a smaller set stay in a larger one and
+        units checked in earlier runs keep being reused.
+        """
+        max_items = self.settings.max_data_items
+        while True:
+            prioritized = await self._prioritize_data_items(graph, max_items)
+            plan = await self._plan_work_units(graph, prioritized)
+            if self.settings.max_new_flows is None or len(prioritized) >= len(graph.items):
+                return prioritized, plan
+            new_units = sum(1 for unit in plan.units if unit.key not in analyzed_keys)
+            if new_units >= self.settings.max_new_flows:
+                return prioritized, plan
+            max_items = max(1, max_items) * 2
+            self.logger.info(
+                f"Plan has {new_units} units of work not checked before, fewer than "
+                f"--num-data-flows-to-analyze {self.settings.max_new_flows}; widening to {max_items} data items"
+            )
+
+    async def _prioritize_data_items(self, graph: DataFlowGraph, max_items: int) -> List[Dict[str, Any]]:
         from .data_item_prioritizer import prioritize_data_items
 
         self.logger.info("\n\n=== INTERNAL FLOWS: DATA ITEM PRIORITIZATION ===")
-        selected, skipped = prioritize_data_items(
-            graph, self.settings.max_data_items, self.settings.include_items
-        )
+        selected, skipped = prioritize_data_items(graph, max_items, self.settings.include_items)
         path = await self._write(
             artifacts.PRIORITIZED_DATA_ITEMS_FILE, {"selected": selected, "skipped_by_type": skipped}
         )
@@ -275,9 +314,10 @@ class InternalFlowPipeline:
         self.logger.info("\n\n=== INTERNAL FLOWS: WORK UNIT PLAN ===")
         # The order and keys of the units do not depend on contracts or hints, so the
         # units are planned once, before any contract exists; each batch attaches its own.
-        plan = await asyncio.to_thread(plan_work_units, graph, prioritized, {}, [], self.settings.max_work_units)
+        max_units = self._work_unit_cap()
+        plan = await asyncio.to_thread(plan_work_units, graph, prioritized, {}, [], max_units)
         self.logger.info(
-            f"Planned {len(plan.units)} units of work (cap {self.settings.max_work_units}), "
+            f"Planned {len(plan.units)} units of work (cap {'none' if max_units is None else max_units}), "
             f"in batches of {max(1, self.settings.batch_size)}"
         )
         if plan.skipped:
@@ -285,6 +325,14 @@ class InternalFlowPipeline:
                 f"  Units of work over the budget, not checked: {len(plan.skipped)} {plan.skipped_by_type()}"
             )
         return plan
+
+    def _work_unit_cap(self) -> Optional[int]:
+        """`max_work_units`, or None (no cap) when `max_new_flows` limits the new work instead."""
+        return None if self.settings.max_new_flows is not None else self.settings.max_work_units
+
+    def _contract_function_cap(self) -> Optional[int]:
+        """`max_functions`, or None (no cap) when `max_new_flows` limits the new work instead."""
+        return None if self.settings.max_new_flows is not None else self.settings.max_functions
 
     # ------------------------------------------------------------------
     # Batches of Phases 4, 6, 7 and 8
@@ -384,7 +432,7 @@ class InternalFlowPipeline:
         from .function_contract_analyzer import select_contract_functions
 
         functions = select_contract_functions(
-            graph, [item["item_id"] for item in prioritized], self.settings.max_functions
+            graph, [item["item_id"] for item in prioritized], self._contract_function_cap()
         )
         function_files = self._function_files()
         included = [
@@ -426,7 +474,8 @@ class InternalFlowPipeline:
     async def _summarize_contracts(self, functions: List[str], batch_run: _BatchRun) -> None:
         """Add the contracts of `functions` to the run's contracts and write all contracts so far."""
         self.logger.info("\n\n=== INTERNAL FLOWS: FUNCTION CONTRACTS ===")
-        self.logger.info(f"Summarizing {len(functions)} functions (cap {self.settings.max_functions})")
+        cap = self._contract_function_cap()
+        self.logger.info(f"Summarizing {len(functions)} functions (cap {'none' if cap is None else cap})")
         failed = 0
         if functions:
             batch_run.contracts.update(await batch_run.contract_analyzer.analyze_all(functions))

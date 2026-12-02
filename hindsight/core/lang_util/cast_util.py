@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import sys
+import time
 
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from functools import lru_cache
@@ -22,6 +23,9 @@ from hindsight.core.constants import (
     AST_DEFAULT_PARALLEL_ENABLED,
     AST_DEFAULT_MAX_WORKERS,
     AST_MIN_FILES_FOR_PARALLEL,
+    AST_CLANG_ERRORS_PER_FILE_KEPT,
+    AST_CLANG_ERROR_FILES_WARN_PERCENT,
+    AST_CLANG_ERROR_FILES_LOGGED,
 )
 
 # Supported file extensions for parsing
@@ -74,6 +78,186 @@ ALLOWED_CONSTANTS_KINDS = {
         getattr(cindex.CursorKind, "MACRO_INSTANTIATION", None),
     ] if k is not None
 }
+
+# ObjC categories and class extensions: @interface Foo (Cat), @interface Foo (), @implementation Foo (Cat).
+# Methods declared or defined in them are named after the extended class (Foo::method), so they
+# match the @implementation Foo definitions instead of becoming bare-selector nodes.
+OBJC_CATEGORY_KINDS = {
+    k for k in [
+        getattr(cindex.CursorKind, "OBJC_CATEGORY_DECL", None),
+        getattr(cindex.CursorKind, "OBJC_CATEGORY_IMPL_DECL", None),
+    ] if k is not None
+}
+
+
+def objc_category_class_name(cursor) -> Optional[str]:
+    """Return the class a category/extension cursor extends (from its OBJC_CLASS_REF child)."""
+    try:
+        for child in cursor.get_children():
+            try:
+                if child.kind == cindex.CursorKind.OBJC_CLASS_REF:
+                    return child.spelling or None
+            except ValueError:
+                # Unknown cursor kind from a libclang/bindings version mismatch
+                continue
+    except Exception:
+        pass
+    return None
+
+
+# Scope kinds whose names qualify a function name (categories are handled via OBJC_CATEGORY_KINDS).
+_FUNCTION_SCOPE_KINDS = {
+    k for k in [
+        cindex.CursorKind.NAMESPACE,
+        cindex.CursorKind.CLASS_DECL,
+        cindex.CursorKind.STRUCT_DECL,
+        cindex.CursorKind.ENUM_DECL,
+        getattr(cindex.CursorKind, "CLASS_TEMPLATE", None),
+        getattr(cindex.CursorKind, "OBJC_INTERFACE_DECL", None),
+        getattr(cindex.CursorKind, "OBJC_IMPLEMENTATION_DECL", None),
+        getattr(cindex.CursorKind, "OBJC_PROTOCOL_DECL", None),
+    ] if k is not None
+}
+
+
+def qualified_function_name(cursor) -> Optional[str]:
+    """
+    Fully qualified name of a function/method cursor, as used by the parallel workers.
+
+    The function registry, call graph, data type usage and constants usage workers all use
+    this, so their keys match (e.g. `Monitor::categoryHelper` for a category method).
+    """
+    parts = []
+    current = cursor
+    while current:
+        if current.kind in OBJC_CATEGORY_KINDS:
+            class_name = objc_category_class_name(current)
+            if class_name:
+                parts.append(class_name)
+        elif getattr(current, "spelling", None):
+            spelling = current.spelling
+            if spelling and current.kind not in (
+                cindex.CursorKind.TRANSLATION_UNIT,
+                cindex.CursorKind.NAMESPACE_REF,
+                cindex.CursorKind.TEMPLATE_REF,
+                cindex.CursorKind.TYPE_REF,
+            ):
+                if current == cursor or current.kind in _FUNCTION_SCOPE_KINDS:
+                    parts.append(spelling)
+
+        if hasattr(current, "semantic_parent") and current.semantic_parent:
+            current = current.semantic_parent
+            if current.kind == cindex.CursorKind.TRANSLATION_UNIT:
+                break
+        else:
+            break
+
+    parts.reverse()
+    return "::".join(parts) if parts else cursor.spelling
+
+def clang_error_diagnostics(tu, max_messages: int) -> Tuple[int, int, List[str]]:
+    """
+    Summarize clang diagnostics with severity >= error for a translation unit.
+
+    Returns:
+        (error_count, fatal_count, first max_messages messages as "file:line: message")
+    """
+    error_count = 0
+    fatal_count = 0
+    messages = []
+    try:
+        for diag in tu.diagnostics:
+            if diag.severity < cindex.Diagnostic.Error:
+                continue
+            error_count += 1
+            if diag.severity >= cindex.Diagnostic.Fatal:
+                fatal_count += 1
+            if len(messages) < max_messages:
+                loc = diag.location
+                where = f"{loc.file.name}:{loc.line}" if loc and loc.file else "<unknown>"
+                messages.append(f"{where}: {diag.spelling}")
+    except Exception as e:
+        logging.debug(f"Failed to read clang diagnostics: {e}")
+    return error_count, fatal_count, messages
+
+
+def log_clang_diagnostics_summary(file_reports: List[Dict[str, Any]], stage: str) -> None:
+    """
+    Log a run-level summary of clang errors collected while parsing files.
+
+    Missing headers or SDK paths do not make clang fail; it still returns a translation unit,
+    but every reference into the missing declarations is unresolved and silently dropped.
+    This summary makes those files visible.
+
+    Args:
+        file_reports: One dict per file with keys 'file' (or 'rel_file'), 'clang_error_count',
+            'clang_fatal_count', 'clang_errors', 'edge_count', 'parse_seconds'
+        stage: Label for log lines (e.g. "Call graph")
+    """
+    total = len(file_reports)
+    if total == 0:
+        return
+
+    with_errors = [r for r in file_reports if r.get('clang_error_count', 0) > 0]
+    with_fatal = [r for r in file_reports if r.get('clang_fatal_count', 0) > 0]
+    zero_edges_with_errors = [r for r in with_errors if r.get('edge_count', 0) == 0]
+    total_edges = sum(r.get('edge_count', 0) for r in file_reports)
+    parse_seconds = sum(r.get('parse_seconds', 0.0) for r in file_reports)
+
+    logging.info(
+        f"[+] {stage} clang summary: {len(with_errors)}/{total} files with errors "
+        f"({len(with_fatal)} with fatal errors, {len(zero_edges_with_errors)} of them with zero edges); "
+        f"{total_edges} edges, {total_edges / total:.1f} edges/file; "
+        f"parse time {parse_seconds:.1f}s total, {parse_seconds / total:.2f}s/file"
+    )
+
+    worst = sorted(with_errors, key=lambda r: r.get('clang_error_count', 0), reverse=True)
+    for r in worst[:AST_CLANG_ERROR_FILES_LOGGED]:
+        first = r.get('clang_errors') or ['']
+        logging.info(
+            f"    {r.get('rel_file') or r.get('file')}: {r.get('clang_error_count', 0)} errors "
+            f"({r.get('clang_fatal_count', 0)} fatal), {r.get('edge_count', 0)} edges; first: {first[0]}"
+        )
+
+    error_pct = (len(with_errors) * 100.0) / total
+    if error_pct > AST_CLANG_ERROR_FILES_WARN_PERCENT:
+        logging.warning(
+            f"[!] {stage}: {error_pct:.0f}% of files had clang errors (threshold "
+            f"{AST_CLANG_ERROR_FILES_WARN_PERCENT}%). Calls into types from headers that failed to load "
+            f"are missing from the call graph. Check clangArgs (SDK via -isysroot, include and framework paths)."
+        )
+
+
+_sdk_warning_emitted = False
+
+
+def warn_if_objc_without_sdk(source_files, clang_args) -> None:
+    """
+    Warn (once per process) when Objective-C files are analyzed without an SDK in clangArgs.
+
+    get_clang_flags_for_file adds no -isysroot, so without one in clangArgs, Foundation and other
+    framework headers may fail to load and message sends to their types are dropped.
+    """
+    global _sdk_warning_emitted
+    if _sdk_warning_emitted:
+        return
+    has_objc = any(Path(str(sf)).suffix.lower() in ('.m', '.mm') for sf in source_files or [])
+    if not has_objc:
+        return
+    args = clang_args or []
+    has_sdk = any(
+        a == '-isysroot' or a.startswith('-isysroot') or a.startswith('--sysroot')
+        for a in args if isinstance(a, str)
+    )
+    if has_sdk:
+        return
+    _sdk_warning_emitted = True
+    logging.warning(
+        "[!] Objective-C sources are being analyzed without an SDK in clangArgs (no -isysroot). "
+        "Framework headers may fail to load, which silently drops calls from the call graph. "
+        "Add e.g. \"-isysroot\", \"<output of `xcrun --show-sdk-path`>\" to clangArgs in the config."
+    )
+
 
 def get_clang_flags_for_file(file_path):
     """Get appropriate clang flags based on file extension."""
@@ -509,44 +693,7 @@ def _process_single_file_for_functions(args: Tuple) -> Dict[str, Any]:
                     continue
                 
                 if cursor_kind in ALLOWED_FUNCTION_KINDS and cursor.is_definition():
-                    # Import CASTUtil methods for naming
-                    name = None
-                    qualified_name = None
-                    parts = []
-                    current = cursor
-                    
-                    valid_parent_kinds = {
-                        cindex.CursorKind.NAMESPACE,
-                        cindex.CursorKind.CLASS_DECL,
-                        cindex.CursorKind.STRUCT_DECL,
-                        cindex.CursorKind.ENUM_DECL,
-                    }
-                    for attr in ["CLASS_TEMPLATE", "OBJC_INTERFACE_DECL", "OBJC_IMPLEMENTATION_DECL", "OBJC_PROTOCOL_DECL"]:
-                        kind = getattr(cindex.CursorKind, attr, None)
-                        if kind:
-                            valid_parent_kinds.add(kind)
-                    
-                    while current:
-                        if getattr(current, "spelling", None):
-                            spelling = current.spelling
-                            if spelling and current.kind not in (
-                                cindex.CursorKind.TRANSLATION_UNIT,
-                                cindex.CursorKind.NAMESPACE_REF,
-                                cindex.CursorKind.TEMPLATE_REF,
-                                cindex.CursorKind.TYPE_REF,
-                            ):
-                                if current == cursor or current.kind in valid_parent_kinds:
-                                    parts.append(spelling)
-                        
-                        if hasattr(current, "semantic_parent") and current.semantic_parent:
-                            current = current.semantic_parent
-                            if current.kind == cindex.CursorKind.TRANSLATION_UNIT:
-                                break
-                        else:
-                            break
-                    
-                    parts.reverse()
-                    name = "::".join(parts) if parts else cursor.spelling
+                    name = qualified_function_name(cursor)
                     
                     if name:
                         start, end = cursor.extent.start, cursor.extent.end
@@ -680,7 +827,11 @@ def _process_single_file_for_data_types(args: Tuple) -> Dict[str, Any]:
                             valid_parent_kinds.add(kind)
                     
                     while current:
-                        if getattr(current, "spelling", None):
+                        if current.kind in OBJC_CATEGORY_KINDS:
+                            class_name = objc_category_class_name(current)
+                            if class_name:
+                                parts.append(class_name)
+                        elif getattr(current, "spelling", None):
                             spelling = current.spelling
                             if spelling and current.kind not in (
                                 cindex.CursorKind.TRANSLATION_UNIT,
@@ -791,11 +942,23 @@ def _process_single_file_for_call_graph(args: Tuple) -> Dict[str, Any]:
             additional_args = clang_args or []
             additional_macros = macro_flags or []
             file_flags = base_flags + additional_args + additional_macros
+            parse_start = time.perf_counter()
             tu = index.parse(str(source_file), args=file_flags)
+            parse_seconds = time.perf_counter() - parse_start
         except Exception as e:
             logging.debug(f"[Worker] Failed to parse {rel}: {e}")
             return {'file': str(source_file), 'edges': {}, 'error': str(e)}
-        
+
+        # clang returns a translation unit even when headers fail to load; references into the
+        # missing declarations then have no `referenced` cursor and their calls are dropped.
+        # Report the errors so the run summary shows which files lost edges.
+        clang_error_count, clang_fatal_count, clang_errors = clang_error_diagnostics(
+            tu, AST_CLANG_ERRORS_PER_FILE_KEPT
+        )
+        if clang_error_count:
+            logging.debug(f"[Worker] {rel}: {clang_error_count} clang errors "
+                          f"({clang_fatal_count} fatal); first: {clang_errors[0] if clang_errors else ''}")
+
         def base_name_only(name: str) -> str:
             idx = name.find('(')
             return name[:idx] if idx != -1 else name
@@ -811,42 +974,8 @@ def _process_single_file_for_call_graph(args: Tuple) -> Dict[str, Any]:
         
         def get_function_name(cursor):
             """Get fully qualified function name."""
-            parts = []
-            current = cursor
-            
-            valid_parent_kinds = {
-                cindex.CursorKind.NAMESPACE,
-                cindex.CursorKind.CLASS_DECL,
-                cindex.CursorKind.STRUCT_DECL,
-                cindex.CursorKind.ENUM_DECL,
-            }
-            for attr in ["CLASS_TEMPLATE", "OBJC_INTERFACE_DECL", "OBJC_IMPLEMENTATION_DECL", "OBJC_PROTOCOL_DECL"]:
-                kind = getattr(cindex.CursorKind, attr, None)
-                if kind:
-                    valid_parent_kinds.add(kind)
-            
-            while current:
-                if getattr(current, "spelling", None):
-                    spelling = current.spelling
-                    if spelling and current.kind not in (
-                        cindex.CursorKind.TRANSLATION_UNIT,
-                        cindex.CursorKind.NAMESPACE_REF,
-                        cindex.CursorKind.TEMPLATE_REF,
-                        cindex.CursorKind.TYPE_REF,
-                    ):
-                        if current == cursor or current.kind in valid_parent_kinds:
-                            parts.append(spelling)
-                
-                if hasattr(current, "semantic_parent") and current.semantic_parent:
-                    current = current.semantic_parent
-                    if current.kind == cindex.CursorKind.TRANSLATION_UNIT:
-                        break
-                else:
-                    break
-            
-            parts.reverse()
-            return "::".join(parts) if parts else cursor.spelling
-        
+            return qualified_function_name(cursor)
+
         def resolve_callable(cursor):
             """Resolve a cursor to a callable function name."""
             if cursor.kind == cindex.CursorKind.CALL_EXPR:
@@ -900,13 +1029,15 @@ def _process_single_file_for_call_graph(args: Tuple) -> Dict[str, Any]:
                                     if fn_name not in forward_map:
                                         forward_map[fn_name] = set()
                                     forward_map[fn_name].add(target)
-                                
-                                try:
-                                    body_children = list(body_cursor.get_children())
-                                    for child in reversed(body_children):
-                                        body_stack.append(child)
-                                except Exception:
-                                    pass
+                            except Exception:
+                                # e.g. ValueError for a cursor kind the bindings don't know;
+                                # still descend so calls nested under it are not lost
+                                pass
+
+                            try:
+                                body_children = list(body_cursor.get_children())
+                                for child in reversed(body_children):
+                                    body_stack.append(child)
                             except Exception:
                                 pass
                 
@@ -931,8 +1062,17 @@ def _process_single_file_for_call_graph(args: Tuple) -> Dict[str, Any]:
         serializable_edges = {}
         for caller, callees in forward_map.items():
             serializable_edges[caller] = list(callees)
-        
-        return {'file': str(source_file), 'edges': serializable_edges}
+
+        return {
+            'file': str(source_file),
+            'edges': serializable_edges,
+            'rel_file': rel,
+            'edge_count': sum(len(callees) for callees in serializable_edges.values()),
+            'clang_error_count': clang_error_count,
+            'clang_fatal_count': clang_fatal_count,
+            'clang_errors': clang_errors,
+            'parse_seconds': parse_seconds,
+        }
         
     except Exception as e:
         logging.debug(f"[Worker] Exception processing {source_file}: {e}")
@@ -1066,32 +1206,7 @@ def _process_single_file_for_data_type_usage(args: Tuple) -> Dict[str, Any]:
                     continue
                 
                 if cursor_kind in ALLOWED_FUNCTION_KINDS and cursor.is_definition():
-                    # Get function name
-                    parts = []
-                    current = cursor
-                    valid_parent_kinds = {
-                        cindex.CursorKind.NAMESPACE,
-                        cindex.CursorKind.CLASS_DECL,
-                        cindex.CursorKind.STRUCT_DECL,
-                        cindex.CursorKind.ENUM_DECL,
-                    }
-                    while current:
-                        if getattr(current, "spelling", None):
-                            spelling = current.spelling
-                            if spelling and current.kind not in (
-                                cindex.CursorKind.TRANSLATION_UNIT,
-                                cindex.CursorKind.NAMESPACE_REF,
-                            ):
-                                if current == cursor or current.kind in valid_parent_kinds:
-                                    parts.append(spelling)
-                        if hasattr(current, "semantic_parent") and current.semantic_parent:
-                            current = current.semantic_parent
-                            if current.kind == cindex.CursorKind.TRANSLATION_UNIT:
-                                break
-                        else:
-                            break
-                    parts.reverse()
-                    fn_name = "::".join(parts) if parts else cursor.spelling
+                    fn_name = qualified_function_name(cursor)
                     
                     if fn_name:
                         collected_types = set()
@@ -1452,32 +1567,7 @@ def _process_single_file_for_constants_usage(args: Tuple) -> Dict[str, Any]:
                     continue
                 
                 if cursor_kind in ALLOWED_FUNCTION_KINDS and cursor.is_definition():
-                    # Get function name
-                    parts = []
-                    current = cursor
-                    valid_parent_kinds = {
-                        cindex.CursorKind.NAMESPACE,
-                        cindex.CursorKind.CLASS_DECL,
-                        cindex.CursorKind.STRUCT_DECL,
-                        cindex.CursorKind.ENUM_DECL,
-                    }
-                    while current:
-                        if getattr(current, "spelling", None):
-                            spelling = current.spelling
-                            if spelling and current.kind not in (
-                                cindex.CursorKind.TRANSLATION_UNIT,
-                                cindex.CursorKind.NAMESPACE_REF,
-                            ):
-                                if current == cursor or current.kind in valid_parent_kinds:
-                                    parts.append(spelling)
-                        if hasattr(current, "semantic_parent") and current.semantic_parent:
-                            current = current.semantic_parent
-                            if current.kind == cindex.CursorKind.TRANSLATION_UNIT:
-                                break
-                        else:
-                            break
-                    parts.reverse()
-                    fn_name = "::".join(parts) if parts else cursor.spelling
+                    fn_name = qualified_function_name(cursor)
                     
                     if fn_name:
                         collected_constants = {}
@@ -1971,7 +2061,9 @@ class CASTUtil:
         
         if errors > 0:
             logging.info(f"[+] Parallel processing completed with {errors} errors out of {len(source_files)} files")
-        
+
+        log_clang_diagnostics_summary([r for r in results if 'error' not in r], "Call graph")
+
         # Merge results
         merged = CASTUtil._merge_parallel_call_graph_results(results)
         total_edges = sum(len(callees) for callees in merged.values())
@@ -2346,7 +2438,12 @@ class CASTUtil:
         valid_parent_kinds = {k for k in valid_parent_kinds if k is not None}
 
         while current:
-            if getattr(current, "spelling", None):
+            if current.kind in OBJC_CATEGORY_KINDS:
+                # Category/extension: use the extended class name so it matches @implementation Foo
+                class_name = objc_category_class_name(current)
+                if class_name:
+                    parts.append(class_name)
+            elif getattr(current, "spelling", None):
                 spelling = current.spelling
                 if spelling and current.kind not in (
                     cindex.CursorKind.TRANSLATION_UNIT,
@@ -3842,11 +3939,13 @@ class CASTUtil:
         Returns:
             Dict mapping caller names to lists of callee names
         """
+        warn_if_objc_without_sdk(source_files, clang_args)
+
         # Determine if parallel processing should be used
         should_parallel, num_workers = CASTUtil._should_use_parallel(
             source_files, use_parallel, max_workers
         )
-        
+
         # Determine macro flags for parallel processing
         if expand_macros:
             if macros is not None:
@@ -3859,7 +3958,7 @@ class CASTUtil:
                 macro_flags = []
         else:
             macro_flags = []
-        
+
         if should_parallel:
             logging.info(f"[+] Building call graph in parallel with {num_workers} workers...")
             if expand_macros:
@@ -3988,7 +4087,13 @@ class CASTUtil:
 
         def add_edge(caller, callee):
             if keep_callee(callee):
-                forward_map.setdefault(caller, set()).add(callee)
+                callees = forward_map.setdefault(caller, set())
+                if callee not in callees:
+                    callees.add(callee)
+                    edge_counter[0] += 1
+
+        # Running edge count, used for per-file edge counts in the clang diagnostics summary
+        edge_counter = [0]
 
         def traverse_body(node, current_fn):
             """Iteratively traverse function body to find call expressions using a stack to avoid deep recursion."""
@@ -3998,11 +4103,16 @@ class CASTUtil:
             
             while stack:
                 current = stack.pop()
-                
-                target = CASTUtil._resolve_callable_expr(current)
-                if target and keep_callee(target):
-                    add_edge(current_fn, target)
-                
+
+                try:
+                    target = CASTUtil._resolve_callable_expr(current)
+                    if target and keep_callee(target):
+                        add_edge(current_fn, target)
+                except Exception:
+                    # e.g. ValueError for a cursor kind the bindings don't know;
+                    # still descend so calls nested under it are not lost
+                    pass
+
                 # Add children to stack for processing (in reverse order to maintain traversal order)
                 try:
                     children = list(current.get_children())
@@ -4010,6 +4120,8 @@ class CASTUtil:
                         stack.append(child)
                 except Exception:
                     continue
+
+        file_reports = []
 
         for source_file in source_files:
             # Resolve repo_root to handle symlinks consistently with file discovery
@@ -4031,10 +4143,17 @@ class CASTUtil:
                 additional_args = clang_args or []
                 additional_macros = macro_flags or []
                 file_flags = base_flags + additional_args + additional_macros
+                parse_start = time.perf_counter()
                 tu = index.parse(str(source_file), args=file_flags)
+                parse_seconds = time.perf_counter() - parse_start
             except Exception as e:
                 logging.error(f"⚠️ parse {rel}: {e}")
                 continue
+
+            clang_error_count, clang_fatal_count, clang_errors = clang_error_diagnostics(
+                tu, AST_CLANG_ERRORS_PER_FILE_KEPT
+            )
+            edges_before = edge_counter[0]
 
             def collect(root_cursor):
                 """Iteratively collect function definitions and build call graph using a stack to avoid deep recursion."""
@@ -4103,6 +4222,18 @@ class CASTUtil:
                 logging.error(f"⚠️ Error processing call graph in file {rel}: {e}")
                 logging.error(f"Continuing with next file...")
                 continue
+
+            # Edges are merged across files, so this undercounts edges already seen in earlier files
+            file_reports.append({
+                'rel_file': rel,
+                'edge_count': edge_counter[0] - edges_before,
+                'clang_error_count': clang_error_count,
+                'clang_fatal_count': clang_fatal_count,
+                'clang_errors': clang_errors,
+                'parse_seconds': parse_seconds,
+            })
+
+        log_clang_diagnostics_summary(file_reports, "Call graph")
 
         # Deduplicate: prefer decorated names with params over plain base names
         result = {}
@@ -5380,6 +5511,27 @@ class CASTUtil:
                 b = base_function_name(callee)
                 sig_hint.setdefault(b, callee)
 
+        def suffix_index(usage):
+            """
+            Map each name X to the first key ending with "::X" or "::X()".
+
+            Equivalent to scanning `for key in usage` for the first such key, but O(1) per lookup;
+            the scan was quadratic once every defined function became a node.
+            """
+            index = {}
+            for key in usage or {}:
+                stripped = key[:-2] if key.endswith("()") else None
+                pos = key.find("::")
+                while pos != -1:
+                    index.setdefault(key[pos + 2:], key)
+                    if stripped is not None and pos + 2 <= len(stripped):
+                        index.setdefault(stripped[pos + 2:], key)
+                    pos = key.find("::", pos + 1)
+            return index
+
+        data_type_suffixes = suffix_index(data_type_usage)
+        constants_suffixes = suffix_index(constants_usage)
+
         def context_for(base_fn):
             entries = definitions_map.get(base_fn)
             if not entries:
@@ -5440,11 +5592,8 @@ class CASTUtil:
                 elif base_fn in data_type_usage:
                     function_data_types = data_type_usage[base_fn]
                 # Try to find a match by checking if any key ends with the base function name
-                else:
-                    for key in data_type_usage:
-                        if key.endswith("::" + base_fn) or key.endswith("::" + base_fn + "()"):
-                            function_data_types = data_type_usage[key]
-                            break
+                elif base_fn in data_type_suffixes:
+                    function_data_types = data_type_usage[data_type_suffixes[base_fn]]
 
             # Add constants usage if available
             function_constants = {}
@@ -5460,11 +5609,8 @@ class CASTUtil:
                 elif base_fn in constants_usage:
                     function_constants = constants_usage[base_fn]
                 # Try to find a match by checking if any key ends with the base function name
-                else:
-                    for key in constants_usage:
-                        if key.endswith("::" + base_fn) or key.endswith("::" + base_fn + "()"):
-                            function_constants = constants_usage[key]
-                            break
+                elif base_fn in constants_suffixes:
+                    function_constants = constants_usage[constants_suffixes[base_fn]]
 
             node = {
                 "function": display_name(base_fn),
@@ -5515,9 +5661,16 @@ class CASTUtil:
 
             return node
 
-        # Build all root nodes first
+        # Build all root nodes first. Include every defined function, not only callers: entry points
+        # with unresolved calls (e.g. XPC handlers) and leaf sinks have no adjacency entry but must
+        # still be graph nodes. Names that differ only by signature/template collapse to one node.
         all_root_nodes = []
-        for caller in sorted(adjacency.keys()):
+        roots = set(adjacency.keys())
+        root_bases = {base_function_name(fn) for fn in roots}
+        for fn in definitions_map.keys():
+            if base_function_name(fn) not in root_bases:
+                roots.add(fn)
+        for caller in sorted(roots):
             root_node = build_node(caller, 0, seen={caller})
             if root_node is not None:  # Only add valid root nodes
                 all_root_nodes.append(root_node)

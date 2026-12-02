@@ -281,6 +281,16 @@ def test_nothing_skipped_within_budget():
     assert plan.skipped == []
 
 
+def test_no_budget_selects_every_unit_in_priority_order():
+    graph, prioritized = _graph_with_many_primary_units_and_hops(10)
+
+    plan = plan_work_units(graph, prioritized, {}, [], max_units=None, hop_share=0.25)
+
+    assert len(plan.units) == 20
+    assert plan.skipped == []
+    assert [u.priority for u in plan.units] == sorted((u.priority for u in plan.units), reverse=True)
+
+
 # --- Contract hash -----------------------------------------------------------------------------
 
 

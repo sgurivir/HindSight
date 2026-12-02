@@ -96,7 +96,7 @@ def build_work_units(
     prioritized: List[Dict[str, Any]],
     contracts: Dict[str, Dict[str, Any]],
     candidates: List[Dict[str, Any]],
-    max_units: int,
+    max_units: Optional[int],
     hop_share: float = INTERNAL_FLOW_HOP_UNIT_SHARE,
 ) -> List[WorkUnit]:
     """The units `plan_work_units` selects within `max_units`."""
@@ -133,7 +133,7 @@ def plan_work_units(
     hop_units = _build_hop_units(graph, ordered_items, item_scores, contracts, candidates)
     hop_units.sort(key=lambda unit: unit.priority, reverse=True)
 
-    budget = max(0, max_units)
+    budget = len(primary_units) + len(hop_units) if max_units is None else max(0, max_units)
     hop_reserve = min(len(hop_units), math.ceil(budget * hop_share))
     primary_count = min(len(primary_units), budget - hop_reserve)
     hop_count = min(len(hop_units), budget - primary_count)

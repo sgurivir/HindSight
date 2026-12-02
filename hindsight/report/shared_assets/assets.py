@@ -7,6 +7,7 @@ A template uses these placeholders:
     __SHARED_CSS__           inside <style>   report_base.css
     __SHARED_JS__            inside <script>  report_grid.js (before the report's own script)
     __PAGINATION_CONTROLS__  in the filter bar pagination_controls.html
+    __BRAND_NAME__           anywhere         branding.BRAND_NAME
 
 Apply the shared assets before the report-specific placeholders, so a report's
 data can never be mistaken for a shared-asset placeholder.
@@ -15,6 +16,8 @@ data can never be mistaken for a shared-asset placeholder.
 import json
 import os
 from typing import Any
+
+from ..branding import BRAND_NAME
 
 _ASSETS_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -31,11 +34,11 @@ def _read_asset(file_name: str) -> str:
 
 
 def apply_shared_assets(template: str) -> str:
-    """Return `template` with every shared-asset placeholder replaced by its file content."""
+    """Return `template` with every shared-asset placeholder replaced by its file content and the brand name filled in."""
     for placeholder, file_name in _PLACEHOLDER_FILES.items():
         if placeholder in template:
             template = template.replace(placeholder, _read_asset(file_name))
-    return template
+    return template.replace("__BRAND_NAME__", BRAND_NAME)
 
 
 def script_safe_json(data: Any) -> str:

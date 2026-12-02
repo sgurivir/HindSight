@@ -42,7 +42,7 @@ class _ScriptedLLM:
         return _block({"contract": dict(_CONTRACT)})
 
 
-def _setup(tmp_path, monkeypatch, max_new_flows=None):
+def _setup(tmp_path, monkeypatch, max_new_flows=None, **settings):
     repo = tmp_path / "repos" / "Fixture"
     if not repo.exists():
         shutil.copytree(FIXTURE_DIR, repo)
@@ -51,7 +51,7 @@ def _setup(tmp_path, monkeypatch, max_new_flows=None):
 
     def _settings(config, max_workers):
         return InternalFlowSettings(max_workers=max_workers, rate_limit=100_000, retry_backoff_seconds=0,
-                                    max_new_flows=max_new_flows)
+                                    max_new_flows=max_new_flows, **settings)
 
     monkeypatch.setattr(pipeline_module.InternalFlowSettings, "from_config", staticmethod(_settings))
     config = {"path_to_repo": str(repo), "astCallGraphDir": str(repo), "output_base_dir": str(out_dir)}
@@ -86,6 +86,35 @@ def test_num_data_flows_limits_checks_and_contracts_and_resumes(tmp_path, monkey
     assert limited.checks == 2
     cache = json.loads((artifacts_dir / "data_flow_analysis" / artifacts.LOGIC_CHECK_CACHE_FILE).read_text())
     assert len(cache) == 2
+
+
+def test_num_data_flows_is_not_limited_by_the_item_unit_and_function_caps(tmp_path, monkeypatch):
+    unlimited = _ScriptedLLM()
+    config, _ = _setup(tmp_path / "unlimited", monkeypatch)
+    run_internal_flows(config, unlimited, max_workers=2)
+    assert unlimited.checks > 2
+
+    # Caps of 1 would allow a single unit, but --num-data-flows-to-analyze lifts them.
+    capped = _ScriptedLLM()
+    config, _ = _setup(tmp_path / "capped", monkeypatch, max_new_flows=1_000,
+                       max_data_items=1, max_work_units=1, max_functions=1)
+    run_internal_flows(config, capped, max_workers=2)
+    assert capped.checks == unlimited.checks
+    assert capped.contracts == unlimited.contracts
+
+
+def test_num_data_flows_checks_n_new_units_on_top_of_earlier_ones(tmp_path, monkeypatch):
+    llm = _ScriptedLLM()
+    config, artifacts_dir = _setup(tmp_path, monkeypatch, max_new_flows=1, max_data_items=1, max_work_units=1)
+    run_internal_flows(config, llm, max_workers=2)
+    assert llm.checks == 1
+
+    # Earlier units are reused, not counted: the second run checks 2 new ones even though the caps are 1.
+    config, _ = _setup(tmp_path, monkeypatch, max_new_flows=2, max_data_items=1, max_work_units=1)
+    run_internal_flows(config, llm, max_workers=2)
+    assert llm.checks == 3
+    cache = json.loads((artifacts_dir / "data_flow_analysis" / artifacts.LOGIC_CHECK_CACHE_FILE).read_text())
+    assert len(cache) == 3
 
 
 def test_issues_located_in_excluded_files_are_not_reported(tmp_path, monkeypatch):

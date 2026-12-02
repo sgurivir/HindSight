@@ -1,10 +1,10 @@
 """
 data_flow_graph.py - Phase 3: the data-flow graph over calls and state accesses.
 
-Combines the call graph (plus `add_selector_edges`) with the Phase 2 state
-access index into one queryable graph: who calls whom, who writes/reads/
-mutates which data item, and which functions form a pair that should mirror
-each other (encode/decode, save/load, add/remove, ...).
+Combines the call graph (plus `add_selector_edges` and `add_protocol_edges`)
+with the Phase 2 state access index into one queryable graph: who calls whom,
+who writes/reads/mutates which data item, and which functions form a pair that
+should mirror each other (encode/decode, save/load, add/remove, ...).
 """
 
 from collections import defaultdict, deque

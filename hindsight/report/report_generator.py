@@ -15,6 +15,7 @@ from datetime import datetime
 from collections import Counter
 
 from ..utils.file_util import read_json_file
+from .branding import BRAND_NAME
 
 # Add the project root to Python path for imports
 project_root = Path(__file__).parent.parent.parent
@@ -211,7 +212,7 @@ def generate_html_report(issues, output_file=DEFAULT_HTML_REPORT, project_name=N
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>HindSight analysis report</title>
+    <title>{brand_name} analysis report</title>
     <style>
         * {{
             margin: 0;
@@ -873,7 +874,7 @@ def generate_html_report(issues, output_file=DEFAULT_HTML_REPORT, project_name=N
 </head>
 <body>
     <div class="sidebar">
-        <h3>HindSight</h3>
+        <h3>{brand_name}</h3>
         <div class="sidebar-item active" data-directory="all">
             <span class="sidebar-item-text">All Issues</span>
             <span class="sidebar-count">({total})</span>
@@ -1591,7 +1592,8 @@ Potential Solution:\\n${{solution}}`;
         issues_json=json.dumps({"issues": issues}, indent=8),
         repository_text=repository_text,
         date_text=date_text,
-        analysis_type=analysis_type
+        analysis_type=analysis_type,
+        brand_name=BRAND_NAME
     )
 
     # If output_file is None, return HTML content as string (for API usage)
@@ -2703,7 +2705,7 @@ def format_directory_name(directory):
 
 def main(directory="llmOutput"):
     """Main function to generate the report"""
-    print("HindSight Report Generator")
+    print(f"{BRAND_NAME} Report Generator")
     print("=" * 40)
 
     # Read all issues from specified directory

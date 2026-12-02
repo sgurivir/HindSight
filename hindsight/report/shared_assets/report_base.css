@@ -1,4 +1,4 @@
-/* Shared stylesheet of the template-based Hindsight reports: the Apple-style palette,
+/* Shared stylesheet of the template-based HTML reports: the Apple-style palette,
    directory sidebar, stat tiles, filter pills, 2-column tile grid and pagination of the
    code_analyzer report. Inlined into each report by shared_assets.apply_shared_assets(). */
 

@@ -11,6 +11,7 @@ from pathlib import Path
 from datetime import datetime
 
 import pytest
+from hindsight.report.branding import BRAND_NAME
 
 # Add project root to path
 project_root = Path(__file__).parent.parent.parent.parent
@@ -180,7 +181,7 @@ class TestGenerateHtmlReport:
             content = f.read()
         
         assert '<!DOCTYPE html>' in content
-        assert 'HindSight' in content
+        assert BRAND_NAME in content
 
     def test_generate_html_report_with_project_name(self, issues_for_report, temp_dir):
         """Test generating HTML report with project name."""

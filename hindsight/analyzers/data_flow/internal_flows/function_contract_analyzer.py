@@ -25,11 +25,11 @@ from ..worker_pool import run_bounded
 logger = logging.getLogger(__name__)
 
 
-def select_contract_functions(graph: Any, item_ids: List[str], max_functions: int) -> List[str]:
+def select_contract_functions(graph: Any, item_ids: List[str], max_functions: Optional[int]) -> List[str]:
     """
     Functions to summarize: those that write, read or mutate `item_ids`
     (primary), then their direct callers and callees (secondary), capped at
-    `max_functions`. Order is deterministic (alphabetical within each group,
+    `max_functions` (None means no limit). Order is deterministic (alphabetical within each group,
     primary before secondary) regardless of `item_ids` order, so the same
     inputs always select the same functions.
     """
@@ -46,7 +46,8 @@ def select_contract_functions(graph: Any, item_ids: List[str], max_functions: in
         secondary.update(graph.callees_of(function))
     secondary_sorted = sorted(secondary - primary)
 
-    return (primary_sorted + secondary_sorted)[:max_functions]
+    selected = primary_sorted + secondary_sorted
+    return selected if max_functions is None else selected[:max_functions]
 
 
 class FunctionContractAnalyzer:

@@ -961,8 +961,10 @@ class CodeAnalysisRunner(UnifiedIssueFilterMixin, ReportGeneratorMixin, Analysis
 
         # Extract configuration values
         llm_analysis_out_dir = config['analysis_dir']
-        project_name = config.get('project_name', '')
         repo_path = config['path_to_repo']
+        # Name the repository after its folder, as the data flow analyzer does; the
+        # config's project_name is often a copied placeholder (e.g. "xyz").
+        project_name = os.path.basename(os.path.normpath(repo_path))
 
         # Check if analysis output directory exists
         if not os.path.exists(llm_analysis_out_dir):

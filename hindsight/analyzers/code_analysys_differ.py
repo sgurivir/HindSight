@@ -20,6 +20,7 @@ from typing import List, Dict, Any
 
 from ..utils.file_util import read_json_file
 from ..utils.log_util import get_logger
+from ..report.branding import BRAND_NAME
 
 # Add the project root to Python path for imports
 project_root = Path(__file__).parent.parent.parent
@@ -217,7 +218,7 @@ class CodeAnalysisDiffer:
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Hindsight Code Analysis Diff Report</title>
+    <title>{brand_name} Code Analysis Diff Report</title>
     <style>
         * {{
             margin: 0;
@@ -676,7 +677,8 @@ class CodeAnalysisDiffer:
             high=stats['high'],
             medium=stats['medium'],
             low=stats['low'],
-            issues_json=issues_json
+            issues_json=issues_json,
+            brand_name=BRAND_NAME
         )
 
         return html_template

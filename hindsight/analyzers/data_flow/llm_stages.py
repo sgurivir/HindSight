@@ -37,6 +37,7 @@ from ...orchestration.pipeline_security import LLMRequestFn, open_security_llm
 from ...utils.config_util import get_api_key_from_config
 from .analysis_filters import should_analyze_node
 from .knowledge_toolset import KnowledgeToolset
+from .protocol_edges import add_protocol_edges
 from .retry_failed import retry_failed_analysis
 from .selector_edges import add_selector_edges
 
@@ -595,8 +596,10 @@ def _run_path_discovery(
     """
     from ...core.constants import (
         PATH_DISCOVERY_MAX_DEPTH,
+        PATH_DISCOVERY_MAX_EXPANSIONS_PER_SOURCE,
         PATH_DISCOVERY_MAX_PATHS_PER_PAIR,
         PATH_DISCOVERY_MAX_TOTAL_PATHS,
+        PROTOCOL_EDGES_MAX_FAN_OUT,
     )
     from ...core.lang_util.call_graph_util import load_call_graph_from_json
     from ..path_discovery import PathDiscovery
@@ -612,6 +615,10 @@ def _run_path_discovery(
     call_graph = load_call_graph_from_json(call_graph_data)
     ctx.logger.info(f"Call graph loaded: {call_graph.get_num_nodes()} nodes, {call_graph.get_num_edges()} edges")
     add_selector_edges(call_graph, call_graph_data, config['path_to_repo'])
+    add_protocol_edges(
+        call_graph, call_graph_data, config['path_to_repo'],
+        fan_out_cap=config.get('protocol_edges_max_fan_out', PROTOCOL_EDGES_MAX_FAN_OUT),
+    )
 
     source_functions: set = set()
     tainted_parameters_by_source: Dict[str, List[str]] = {}
@@ -646,12 +653,16 @@ def _run_path_discovery(
     max_depth = config.get('path_discovery_max_depth', PATH_DISCOVERY_MAX_DEPTH)
     max_per_pair = config.get('path_discovery_max_paths_per_pair', PATH_DISCOVERY_MAX_PATHS_PER_PAIR)
     max_total = config.get('path_discovery_max_total_paths', PATH_DISCOVERY_MAX_TOTAL_PATHS)
+    max_expansions = config.get(
+        'path_discovery_max_expansions_per_source', PATH_DISCOVERY_MAX_EXPANSIONS_PER_SOURCE
+    )
 
     discoverer = PathDiscovery(
         call_graph=call_graph,
         max_path_depth=max_depth,
         max_paths_per_pair=max_per_pair,
         max_total_paths=max_total,
+        max_expansions_per_source=max_expansions,
     )
 
     candidate_flows = discoverer.discover_paths(source_functions, sink_function_map)
@@ -676,6 +687,11 @@ def _run_path_discovery(
     ctx.logger.info(f"  Unique (source, sink) pairs: {stats['unique_pairs']}")
     ctx.logger.info(f"  Unique sources with paths: {stats['unique_sources']}")
     ctx.logger.info(f"  Unique sinks reached: {stats['unique_sinks']}")
+    if discoverer.truncated_sources:
+        ctx.logger.info(
+            f"  Sources with exploration capped at {max_expansions} partial paths: "
+            f"{len(discoverer.truncated_sources)}"
+        )
     if stats['path_length_distribution']:
         ctx.logger.info(f"  Path lengths: {stats['path_length_distribution']}")
     if stats['flows_by_sink_category']:

@@ -19,6 +19,7 @@ from collections import Counter
 from ..utils.file_util import read_json_file
 from ..utils.output_directory_provider import get_output_directory_provider
 from ..utils.hash_util import HashUtil
+from .branding import BRAND_NAME
 
 # Add the project root to Python path for imports
 project_root = Path(__file__).parent.parent.parent
@@ -425,7 +426,7 @@ def generate_html_report_with_callstacks(issues, output_file=DEFAULT_HTML_REPORT
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>LLM_StaticAnalysys analysis report</title>
+    <title>{BRAND_NAME} analysis report</title>
     <style>
         * {{
             margin: 0;
@@ -1242,7 +1243,7 @@ def generate_html_report_with_callstacks(issues, output_file=DEFAULT_HTML_REPORT
 </head>
 <body>
     <div class="sidebar">
-        <h3>LLM_StaticAnalysys</h3>
+        <h3>{BRAND_NAME}</h3>
         <div class="sidebar-item active" data-directory="all">
             <span class="sidebar-item-text">All Issues</span>
             <span class="sidebar-count">({stats['total']})</span>

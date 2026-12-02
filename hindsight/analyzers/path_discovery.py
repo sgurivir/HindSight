@@ -29,6 +29,7 @@ class PathDiscovery:
         max_path_depth: int = 10,
         max_paths_per_pair: int = 3,
         max_total_paths: int = 5000,
+        max_expansions_per_source: int = 200_000,
     ):
         """
         Args:
@@ -36,11 +37,16 @@ class PathDiscovery:
             max_path_depth: Maximum number of hops from source to sink
             max_paths_per_pair: Maximum paths to keep per (source, sink) pair
             max_total_paths: Hard cap on total candidate paths
+            max_expansions_per_source: Maximum partial paths explored from one source.
+                Caps BFS work, which is otherwise exponential in depth on dense graphs.
         """
         self.graph = call_graph
         self.max_path_depth = max_path_depth
         self.max_paths_per_pair = max_paths_per_pair
         self.max_total_paths = max_total_paths
+        self.max_expansions_per_source = max_expansions_per_source
+        # Sources whose BFS stopped at max_expansions_per_source (set by discover_paths)
+        self.truncated_sources: List[str] = []
 
     def discover_paths(
         self,
@@ -68,6 +74,7 @@ class PathDiscovery:
         sink_set = set(sink_functions.keys())
         candidate_flows: List[Dict[str, Any]] = []
         pair_counts: Dict[Tuple[str, str], int] = {}
+        self.truncated_sources = []
 
         sources_in_graph = source_functions & self.graph.nodes
         sinks_in_graph = sink_set & self.graph.nodes
@@ -97,9 +104,16 @@ class PathDiscovery:
 
             remaining_budget = self.max_total_paths - len(candidate_flows)
             paths_from_source = self._bfs_paths_from_source(
-                source, sink_set, sink_functions, pair_counts, remaining_budget
+                source, sink_set, sink_functions, pair_counts, remaining_budget, reachable_to_sink
             )
             candidate_flows.extend(paths_from_source)
+
+        if self.truncated_sources:
+            logger.warning(
+                f"Path exploration capped at {self.max_expansions_per_source} partial paths for "
+                f"{len(self.truncated_sources)} source(s); some flows from them may be missing: "
+                f"{self.truncated_sources[:5]}{'...' if len(self.truncated_sources) > 5 else ''}"
+            )
 
         logger.info(
             f"Path discovery complete: {len(candidate_flows)} candidate flows found "
@@ -144,6 +158,7 @@ class PathDiscovery:
         sink_functions: Dict[str, str],
         pair_counts: Dict[Tuple[str, str], int],
         budget: int,
+        reachable_to_sink: Set[str],
     ) -> List[Dict[str, Any]]:
         """
         BFS from a single source, collecting all paths that reach a sink.
@@ -151,18 +166,28 @@ class PathDiscovery:
         Each queue entry tracks the full path to avoid revisiting nodes within
         the same path (preventing cycles), while still allowing different paths
         to share intermediate nodes.
+
+        Callees outside `reachable_to_sink` are not expanded: they cannot reach a
+        sink within max_path_depth hops, so no path through them can either.
+        Exploration stops after max_expansions_per_source partial paths, and the
+        source is recorded in `self.truncated_sources`.
         """
         results: List[Dict[str, Any]] = []
 
         # BFS queue: (current_node, path_so_far)
         queue: deque = deque()
         queue.append((source, [source]))
+        expansions = 0
 
         while queue:
             if len(results) >= budget:
                 break
+            if expansions >= self.max_expansions_per_source:
+                self.truncated_sources.append(source)
+                break
 
             current, path = queue.popleft()
+            expansions += 1
 
             if len(path) - 1 > self.max_path_depth:
                 continue
@@ -193,7 +218,8 @@ class PathDiscovery:
             if len(path) - 1 == self.max_path_depth:
                 continue
             for callee in self.graph.get_outgoing_edges(current):
-                if callee not in path:  # cycle avoidance within this path
+                # Cycle avoidance within this path; prune callees that cannot reach a sink
+                if callee not in path and callee in reachable_to_sink:
                     queue.append((callee, path + [callee]))
 
         return results
