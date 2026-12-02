@@ -255,6 +255,7 @@ Connects the dots: finds call paths from source functions (Step 4) to sink funct
 
 1. **Load inputs** — Sources (and their `tainted_parameters`) from `ext_input_cache.json` + call tree annotations; sinks from `data_sinks.json`.
 2. **Selector edges** — `add_selector_edges()` (`hindsight/analyzers/data_flow/selector_edges.py`) adds an edge from every function that references `@selector(x)`, `#selector(x)` or `NSSelectorFromString(@"x")` to each repository method with selector `x`. This covers `performSelector:`, target-action, `NSNotificationCenter addObserver:selector:` and `NSTimer`. The edge goes from the registering function to the target, which approximates the later invocation.
+   **Protocol edges** — `add_protocol_edges()` (`hindsight/analyzers/data_flow/protocol_edges.py`) then adds an edge from each call on a protocol-typed receiver or NSXPC remote object proxy to every conforming class's implementation, skipping call sites with more than `protocol_edges_max_fan_out` (default 30) implementations. Both run wherever the call graph is built for data flow (Step 6 and internal flows).
 3. **Reverse reachability precomputation** — BFS backward from all sinks using `reverse_edges` (callee→callers) to find every node that CAN reach a sink within `max_path_depth` hops. Sources not in this set are skipped entirely.
 4. **Forward BFS per source** — From each source, BFS following outgoing call edges (caller→callee). Every time a sink is reached, the path is recorded and the search **continues past it**, so deeper sinks are found too (e.g. `source → logWrapper (sink) → copyHelper (sink)` yields two flows). A source that is itself a sink yields a **zero-length flow** (`path: [source]`, `path_length: 0`). `authentication_authorization` sinks are traversed but never recorded as flows.
 5. **Cycle avoidance** — Each BFS path tracks its own visited set, preventing infinite loops while allowing different paths to share intermediate nodes.
@@ -267,8 +268,8 @@ Connects the dots: finds call paths from source functions (Step 4) to sink funct
 | Calls inside blocks/closures (`dispatch_async`, `DispatchQueue.async { }`, `addOperationWithBlock:`) | Yes — credited to the enclosing function by the AST walkers |
 | Function pointer arguments (`dispatch_async_f(q, ctx, worker)`) | Yes |
 | `@selector` / `#selector` / `NSSelectorFromString` targets | Yes — added by `add_selector_edges()` |
-| Delegate / protocol calls → conforming implementations | **No** — ObjC protocol calls are filtered out during AST extraction; needs type information in the AST walkers |
-| XPC / NSXPC client → exported-interface method | **No** — exported methods are entry points; Step 4 classifies them as sources |
+| Delegate / protocol calls → conforming implementations | Yes (approximate) — added by `add_protocol_edges()` from source scanning; calls on `self`/`super`, common selectors and high fan-out call sites are skipped |
+| XPC / NSXPC client → exported-interface method | Yes (approximate) — `add_protocol_edges()`, for protocols registered with `NSXPCInterface` or calls on `remoteObjectProxy`. Exported methods are also Step 4 sources |
 
 Flows through the missing edges are not discovered.
 
